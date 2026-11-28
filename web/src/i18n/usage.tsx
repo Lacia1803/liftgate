@@ -117,6 +117,22 @@ const zh = {
     restored: "已恢复默认价格。",
     removed: "已清除自定义价格，这个模型回到未定价状态。",
   },
+  quota: {
+    title: "账户配额",
+    sub: "来自 Antigravity CLI（agy /usage）的实时剩余配额与重置时间。",
+    refresh: "刷新",
+    refreshing: "刷新中…",
+    cached: "缓存",
+    updatedAt: (ts: string) => `更新于 ${ts}`,
+    low: "偏低",
+    window5h: "5 小时限额",
+    windowWeekly: "每周限额",
+    notStarted: "尚未触发重置周期",
+    resetDue: (ts: string) => `即将重置 · ${ts}`,
+    resetsIn: (countdown: string, ts: string) => `${countdown}后重置 · ${ts}`,
+    empty: "未返回任何配额分组。",
+    loadFailed: (error: string) => `无法读取账户配额：${error}`,
+  },
 };
 
 export type UsageMessages = typeof zh;
@@ -237,6 +253,22 @@ const en: UsageMessages = {
     saved: "Price saved; costs recalculated.",
     restored: "Default price restored.",
     removed: "Custom price removed; the model is unpriced again.",
+  },
+  quota: {
+    title: "Account quota",
+    sub: "Remaining Antigravity account limits and reset windows from `agy /usage`.",
+    refresh: "Refresh",
+    refreshing: "Refreshing…",
+    cached: "Cached",
+    updatedAt: (ts) => `Updated ${ts}`,
+    low: "Low",
+    window5h: "5-hour limit",
+    windowWeekly: "Weekly limit",
+    notStarted: "Reset cycle not started",
+    resetDue: (ts) => `Reset due · ${ts}`,
+    resetsIn: (countdown, ts) => `Resets in ${countdown} · ${ts}`,
+    empty: "No quota groups returned.",
+    loadFailed: (error) => `Could not load account quota: ${error}`,
   },
 };
 

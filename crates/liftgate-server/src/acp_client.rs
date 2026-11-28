@@ -21,7 +21,7 @@ use liftgate_types::{
         SessionUpdatePayload, SystemPromptAppendMeta,
     },
     config::{AcpModeId, GatewayLimits, ModelId, ProxyUrl, SessionId},
-    telemetry::{AcpProcessTelemetry, StderrLogEntry},
+    telemetry::{AccountQuotaSnapshot, AcpProcessTelemetry, StderrLogEntry},
 };
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::value::RawValue;
@@ -41,6 +41,7 @@ use crate::{
     error::AcpError,
     job::{ProcessGroupGuard, configure_command_group},
     platform::configure_acp_child_env,
+    quota::{AccountQuotaCache, AccountQuotaError},
     session_pool::SessionPool,
     telemetry::unix_timestamp_ms,
 };
@@ -176,6 +177,15 @@ pub trait AcpBackend: Send + Sync + 'static {
             last_auto_updated_from: None,
             auto_update_note: None,
         }
+    }
+
+    /// Queries the active Antigravity account's remaining quota windows (cached with a short TTL
+    /// unless `force_refresh` is `true`).
+    fn account_quota(
+        &self,
+        _force_refresh: bool,
+    ) -> impl Future<Output = Result<AccountQuotaSnapshot, AccountQuotaError>> + Send {
+        async { Err(AccountQuotaError::Unsupported) }
     }
 }
 
@@ -447,6 +457,7 @@ pub struct LiveAcpClient {
     models_tx: watch::Sender<Arc<[AvailableModel]>>,
     models_rx: watch::Receiver<Arc<[AvailableModel]>>,
     auto_update_state: Mutex<AutoUpdateTelemetryState>,
+    quota_cache: AccountQuotaCache,
 }
 
 struct LiveAcpGeneration {
@@ -794,6 +805,7 @@ impl LiveAcpClient {
             models_tx,
             models_rx,
             auto_update_state: Mutex::new(AutoUpdateTelemetryState::default()),
+            quota_cache: AccountQuotaCache::default(),
         };
 
         // Warm up model catalog so `GET /v1/models` immediately sees all account models; if `agy`
@@ -1271,6 +1283,20 @@ impl AcpBackend for Arc<LiveAcpClient> {
 
     fn process_telemetry(&self, default_model: &str, acp_mode: &str) -> AcpProcessTelemetry {
         (**self).process_telemetry(default_model, acp_mode)
+    }
+
+    async fn account_quota(
+        &self,
+        force_refresh: bool,
+    ) -> Result<AccountQuotaSnapshot, AccountQuotaError> {
+        self.quota_cache
+            .get_or_fetch(
+                &self.cfg.binary_path,
+                &self.cfg.session_cwd,
+                self.cfg.agy_proxy.as_ref(),
+                force_refresh,
+            )
+            .await
     }
 }
 

@@ -1,4 +1,5 @@
 import type {
+  AccountQuotaSnapshot,
   CacheTelemetrySummary,
   ContextCaptureConfigUpdate,
   ContextCaptureDetailResponse,
@@ -118,6 +119,8 @@ export interface GatewayClient {
 
   /** Everything recorded, or only the usage within `range`. */
   usage(range?: UsageRange): Promise<UsageResponse>;
+  /** Antigravity account quota windows from `agy /usage` (cached unless `refresh` is true). */
+  accountQuota(refresh?: boolean): Promise<AccountQuotaSnapshot>;
   /** Usage per interval between consecutive `bounds` (ascending unix ms, e.g. local midnights). */
   usageSeries(bounds: readonly number[]): Promise<UsageSeriesResponse>;
   resetUsage(): Promise<UsageSummary>;
@@ -313,6 +316,10 @@ export class HttpGatewayClient implements GatewayClient {
         ? `/api/telemetry/usage?from=${Math.floor(range.from)}&to=${Math.floor(range.to)}`
         : "/api/telemetry/usage",
     );
+  }
+
+  accountQuota(refresh = false): Promise<AccountQuotaSnapshot> {
+    return this.request(refresh ? "/api/telemetry/quota?refresh=true" : "/api/telemetry/quota");
   }
 
   usageSeries(bounds: readonly number[]): Promise<UsageSeriesResponse> {

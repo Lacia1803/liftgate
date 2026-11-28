@@ -964,3 +964,30 @@ export interface PricingResponse {
   defaults_as_of: string;
   entries: ModelPricingEntry[];
 }
+
+/* ---------- Account quota (`/api/telemetry/quota`) ---------- */
+
+export interface AccountQuotaBucket {
+  id: string;
+  name: string;
+  description?: string | null;
+  window: string;
+  /** Remaining quota fraction in `0..1`. */
+  remaining_fraction: number;
+  /** ISO 8601 UTC timestamp when this bucket resets, or null/absent when not yet active. */
+  reset_time?: string | null;
+}
+
+export interface AccountQuotaGroup {
+  name: string;
+  description?: string | null;
+  buckets: AccountQuotaBucket[];
+}
+
+export interface AccountQuotaSnapshot {
+  description?: string | null;
+  groups: AccountQuotaGroup[];
+  fetched_at_unix_ms: number;
+  cached: boolean;
+  cache_ttl_secs: number;
+}

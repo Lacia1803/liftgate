@@ -9,7 +9,9 @@ import {
   CircleDollarSign,
   Coins,
   ExternalLink,
+  Gauge,
   Pencil,
+  RefreshCw,
   RotateCcw,
   Undo2,
   X,
@@ -38,7 +40,7 @@ import { useGateway } from "@/hooks/gateway";
 import { useMediaQuery } from "@/hooks/useMediaQuery";
 import { type Resource, useRevisionResource } from "@/hooks/useResource";
 import { useToday } from "@/hooks/useToday";
-import { errorMessage, type UsageRange } from "@/lib/api";
+import { errorMessage, isUnsupported, type UsageRange } from "@/lib/api";
 import {
   addDays,
   dayBounds,
@@ -60,6 +62,8 @@ import {
 } from "@/lib/format";
 import { useI18n } from "@/lib/i18n";
 import type {
+  AccountQuotaBucket,
+  AccountQuotaSnapshot,
   ModelPrice,
   ModelPricingEntry,
   ModelUsage,
@@ -72,6 +76,158 @@ import type {
 import type { ViewProps } from "@/views/types";
 
 type Banner = { tone: "ok" | "err"; text: string } | null;
+
+function formatQuotaCountdown(resetIso: string | null | undefined, nowMs: number): string | null {
+  if (!resetIso) return null;
+  const resetMs = Date.parse(resetIso);
+  if (!Number.isFinite(resetMs)) return null;
+  const diffSec = Math.floor((resetMs - nowMs) / 1000);
+  if (diffSec <= 0) return "";
+  const days = Math.floor(diffSec / 86400);
+  const hours = Math.floor((diffSec % 86400) / 3600);
+  const minutes = Math.floor((diffSec % 3600) / 60);
+  if (days > 0) return `${days}d ${hours}h ${minutes}m`;
+  if (hours > 0) return `${hours}h ${minutes}m`;
+  return `${Math.max(1, minutes)}m`;
+}
+
+function quotaWindowLabel(bucket: AccountQuotaBucket, labels: { window5h: string; windowWeekly: string }): string {
+  const w = bucket.window.toLowerCase();
+  if (w === "5h") return labels.window5h;
+  if (w === "weekly") return labels.windowWeekly;
+  return bucket.name || bucket.id || bucket.window;
+}
+
+function AccountQuotaCard({ gatewayKey }: { gatewayKey: string }): React.JSX.Element | null {
+  const { client } = useGateway();
+  const { m } = useI18n();
+  const q = m.usage.quota;
+  const [data, setData] = useState<AccountQuotaSnapshot | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [unsupported, setUnsupported] = useState(false);
+
+  const load = React.useCallback(
+    async (forceRefresh: boolean) => {
+      if (forceRefresh) setRefreshing(true);
+      else setLoading(true);
+      setError(null);
+      try {
+        const snap = await client.accountQuota(forceRefresh);
+        setData(snap);
+        setUnsupported(false);
+      } catch (err) {
+        if (isUnsupported(err)) {
+          setUnsupported(true);
+        } else {
+          setError(errorMessage(err));
+        }
+      } finally {
+        setLoading(false);
+        setRefreshing(false);
+      }
+    },
+    [client],
+  );
+
+  useEffect(() => {
+    setData(null);
+    setUnsupported(false);
+    void load(false);
+  }, [gatewayKey, load]);
+
+  if (unsupported) return null;
+
+  const nowMs = Date.now();
+  const subParts: string[] = [q.sub];
+  if (data) subParts.push(q.updatedAt(formatDateTime(data.fetched_at_unix_ms)));
+
+  return (
+    <Card
+      title={
+        <span className="inline-flex items-center gap-1.5">
+          <Gauge className="h-4 w-4 text-fg-3" />
+          {q.title}
+          {data?.cached && <Tag>{q.cached}</Tag>}
+        </span>
+      }
+      sub={subParts.join(" · ")}
+      actions={
+        <Button size="sm" disabled={loading || refreshing} onClick={() => void load(true)}>
+          <RefreshCw className={refreshing ? "h-3.5 w-3.5 animate-spin" : "h-3.5 w-3.5"} />
+          {refreshing ? q.refreshing : q.refresh}
+        </Button>
+      }
+    >
+      {error && !data ? (
+        <Note tone="err" icon={<CircleAlert />}>
+          {q.loadFailed(error)}
+          <Button size="sm" className="ml-2" onClick={() => void load(true)}>
+            {m.usage.retry}
+          </Button>
+        </Note>
+      ) : loading && !data ? (
+        <Loading />
+      ) : !data || data.groups.length === 0 ? (
+        <p className="lg-hint m-0">{q.empty}</p>
+      ) : (
+        <div className="space-y-3">
+          {error && (
+            <Note tone="err" icon={<CircleAlert />}>
+              {q.loadFailed(error)}
+            </Note>
+          )}
+          <div className="grid gap-3 md:grid-cols-2">
+            {data.groups.map((group) => (
+              <div
+                key={group.name}
+                className="rounded-lg border border-border-subtle bg-surface-subtle/40 p-3 space-y-2.5"
+              >
+                <div className="min-w-0">
+                  <div className="text-[13px] font-medium text-fg-1">{group.name}</div>
+                  {group.description && (
+                    <div className="mt-0.5 text-[11.5px] text-fg-3 line-clamp-2" title={group.description}>
+                      {group.description}
+                    </div>
+                  )}
+                </div>
+                <div className="space-y-2.5">
+                  {group.buckets.map((bucket) => {
+                    const frac = Math.max(0, Math.min(1, bucket.remaining_fraction));
+                    const pct = frac * 100;
+                    const tone = pct < 20 ? "err" : pct < 50 ? "warn" : "ok";
+                    const label = quotaWindowLabel(bucket, q);
+                    const countdown = formatQuotaCountdown(bucket.reset_time, nowMs);
+                    const resetLabel =
+                      countdown === null || !bucket.reset_time
+                        ? q.notStarted
+                        : countdown === ""
+                          ? q.resetDue(formatDateTime(Date.parse(bucket.reset_time)))
+                          : q.resetsIn(countdown, formatDateTime(Date.parse(bucket.reset_time)));
+                    return (
+                      <div key={bucket.id || `${group.name}-${bucket.window}`} className="space-y-1">
+                        <div className="flex items-center justify-between gap-2 text-[12px]">
+                          <span className="text-fg-2">{label}</span>
+                          <span className="inline-flex items-center gap-1.5">
+                            {pct < 20 && <Pill tone="err">{q.low}</Pill>}
+                            <span className="lg-num font-medium text-fg-1">{pct.toFixed(1)}%</span>
+                          </span>
+                        </div>
+                        <Meter ratio={frac} tone={tone} label={`${group.name} ${label}`} />
+                        <div className="text-[11px] text-fg-3">{resetLabel}</div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+    </Card>
+  );
+}
 
 /** A failed fetch, said plainly, with a way to try again. */
 function FetchError({ error, onRetry }: { error: string | null; onRetry: () => void }): React.JSX.Element {
@@ -841,6 +997,8 @@ export function UsageView({ arg, navigate }: ViewProps): React.JSX.Element {
           {banner.text}
         </Note>
       )}
+
+      <AccountQuotaCard gatewayKey={key} />
 
       <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
         <Segmented<PeriodId | "day">

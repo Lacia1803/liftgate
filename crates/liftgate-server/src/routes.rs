@@ -50,6 +50,7 @@ use crate::{
     provider_runtime::{
         compute_conversation_anchor_key, execute_provider_aware_turn_with_affinity,
     },
+    quota::AccountQuotaError,
     session_pool::SessionPool,
     telemetry::{TelemetryHub, unix_timestamp_ms},
     tool_catalog::build_session_tool_catalog,
@@ -358,6 +359,7 @@ pub fn build_router<B: AcpBackend>(state: AppState<B>) -> Router {
             post(handle_set_context_capture::<B>),
         )
         .route("/api/telemetry/usage", get(handle_get_usage::<B>))
+        .route("/api/telemetry/quota", get(handle_get_account_quota::<B>))
         .route(
             "/api/telemetry/usage/series",
             get(handle_get_usage_series::<B>),
@@ -5085,6 +5087,42 @@ async fn handle_get_usage<B: AcpBackend>(
         }
     };
     Json(state.telemetry.usage_report(range)).into_response()
+}
+
+async fn handle_get_account_quota<B: AcpBackend>(
+    State(state): State<AppState<B>>,
+    headers: HeaderMap,
+    uri: Uri,
+) -> Response {
+    if let Err(err) = check_auth_with_query(&headers, &uri, state.config.api_key.as_deref()) {
+        return err.into_openai_response();
+    }
+    let force_refresh =
+        query_param(&uri, "refresh").is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    match state.backend.account_quota(force_refresh).await {
+        Ok(snapshot) => Json(snapshot).into_response(),
+        Err(AccountQuotaError::Unsupported) => telemetry_error(
+            StatusCode::NOT_IMPLEMENTED,
+            "not_implemented_error",
+            "account quota inspection is not supported by this backend".to_owned(),
+        ),
+        Err(AccountQuotaError::Timeout { timeout_secs }) => {
+            tracing::warn!(timeout_secs, "account quota query timed out");
+            telemetry_error(
+                StatusCode::GATEWAY_TIMEOUT,
+                "timeout_error",
+                format!("`agy /usage` timed out after {timeout_secs}s"),
+            )
+        }
+        Err(err) => {
+            tracing::warn!(error = ?err, "failed to fetch Antigravity account quota");
+            telemetry_error(
+                StatusCode::BAD_GATEWAY,
+                "upstream_error",
+                format!("failed to fetch account quota: {err}"),
+            )
+        }
+    }
 }
 
 /// Parses `bounds` (`t0,t1,…` in unix ms, commas optionally percent-encoded): two to

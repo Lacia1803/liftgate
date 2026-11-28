@@ -1503,6 +1503,44 @@ pub struct ContextCaptureDetailResponse {
     pub payload: FullContextPayload,
 }
 
+/// One quota bucket (for example, 5-hour or weekly remaining allowance) within a model group.
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+pub struct AccountQuotaBucket {
+    pub id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    pub window: String,
+    /// Remaining quota fraction in `0.0..=1.0`.
+    pub remaining_fraction: f64,
+    /// ISO 8601 UTC timestamp when this bucket resets, or `None` when not yet active.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_time: Option<String>,
+}
+
+/// Model group sharing one set of Antigravity quota buckets.
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+pub struct AccountQuotaGroup {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub buckets: Vec<AccountQuotaBucket>,
+}
+
+/// Response served by `GET /api/telemetry/quota`.
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+pub struct AccountQuotaSnapshot {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub groups: Vec<AccountQuotaGroup>,
+    pub fetched_at_unix_ms: u64,
+    #[serde(default)]
+    pub cached: bool,
+    pub cache_ttl_secs: u64,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

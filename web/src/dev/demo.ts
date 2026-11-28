@@ -11,6 +11,7 @@ import type {
 } from "@/lib/api";
 import { ApiError } from "@/lib/api";
 import type {
+  AccountQuotaSnapshot,
   AvailableModel,
   CacheTelemetrySummary,
   CapturedFullMessage,
@@ -2139,6 +2140,58 @@ export function createDemoClient(): GatewayClient {
 
     usage(range?: UsageRange): Promise<UsageResponse> {
       return wait(usageReport(range));
+    },
+
+    accountQuota(refresh = false): Promise<AccountQuotaSnapshot> {
+      const now = Date.now();
+      return wait({
+        description: "Demo Antigravity account quota snapshot.",
+        fetched_at_unix_ms: now,
+        cached: !refresh,
+        cache_ttl_secs: 60,
+        groups: [
+          {
+            name: "Gemini Models",
+            description: "Gemini 4 Neon, Gemini 4 Carbon, Gemini 4 Argon, Gemini 4 Hydrogen, Gemini 3.8 Flash",
+            buckets: [
+              {
+                id: "gemini-weekly",
+                name: "Weekly Limit Remaining",
+                window: "weekly",
+                remaining_fraction: 0.92,
+                reset_time: new Date(now + 5 * 86_400_000 + 6 * 3_600_000).toISOString(),
+              },
+              {
+                id: "gemini-5h",
+                name: "Five Hour Limit Remaining",
+                window: "5h",
+                remaining_fraction: 0.74,
+                reset_time: new Date(now + 3 * 3_600_000 + 25 * 60_000).toISOString(),
+              },
+            ],
+          },
+          {
+            name: "Claude and GPT models",
+            description: "Claude Opus 5.5, Claude Sonnet 5.5, GPT-OSS 120B",
+            buckets: [
+              {
+                id: "3p-weekly",
+                name: "Weekly Limit Remaining",
+                window: "weekly",
+                remaining_fraction: 1,
+                reset_time: null,
+              },
+              {
+                id: "3p-5h",
+                name: "Five Hour Limit Remaining",
+                window: "5h",
+                remaining_fraction: 1,
+                reset_time: null,
+              },
+            ],
+          },
+        ],
+      });
     },
 
     usageSeries(bounds: readonly number[]): Promise<UsageSeriesResponse> {
