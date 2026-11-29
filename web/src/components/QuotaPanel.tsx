@@ -8,7 +8,13 @@ import { formatDateTime } from "@/lib/format";
 import { useI18n } from "@/lib/i18n";
 import { isStatefulProvider } from "@/lib/provider";
 import { cn } from "@/lib/utils";
-import type { ProviderQuota, ProviderTelemetrySummary, QuotaFailureKind, QuotaMeter } from "@/types/telemetry";
+import type {
+  ProviderQuota,
+  ProviderTelemetrySummary,
+  QuotaFailureKind,
+  QuotaMeter,
+  UsageSummary,
+} from "@/types/telemetry";
 
 type QuotaText = ReturnType<typeof useI18n>["m"]["usage"]["quota"];
 type MeterTone = "ok" | "warn" | "err";
@@ -207,9 +213,14 @@ function useProviderQuotas(targets: readonly Target[], gatewayVersion: string) {
   const refresh = useCallback(() => {
     if (targets.length > 0) read(targets, true, true);
   }, [targets, read]);
-  const refreshQuietly = useCallback(() => {
-    if (targets.length > 0) read(targets, true, false);
-  }, [targets, read]);
+  /** A background re-read of `ids` (every provider when absent). */
+  const refreshQuietly = useCallback(
+    (ids?: ReadonlySet<string>) => {
+      const list = ids ? targets.filter((target) => ids.has(target.id)) : targets;
+      if (list.length > 0) read(list, true, false);
+    },
+    [targets, read],
+  );
 
   return { rows, unsupported, forcing: forcing > 0, refresh, refreshQuietly };
 }
@@ -217,29 +228,61 @@ function useProviderQuotas(targets: readonly Target[], gatewayVersion: string) {
 /** Finished turns show in the quota within this long: one forced read per interval at most. */
 const TURN_REFRESH = MINUTE;
 
+/** Calls so far per provider (`null` before the gateway reports usage), as a stable string. */
+function callsKey(usage: UsageSummary | undefined): string | null {
+  if (!usage) return null;
+  return (usage.by_provider ?? [])
+    .map((p) => `${p.provider_id}\t${p.calls}`)
+    .sort()
+    .join("\n");
+}
+
+function parseCalls(key: string): Map<string, string> {
+  const calls = new Map<string, string>();
+  for (const line of key ? key.split("\n") : []) {
+    const tab = line.indexOf("\t");
+    calls.set(line.slice(0, tab), line.slice(tab + 1));
+  }
+  return calls;
+}
+
 /**
- * Reads again after turns finish (the usage revision moves), so a balance never stays at its
- * pre-turn value: a burst of turns makes one forced read, at most one per `TURN_REFRESH`.
+ * Reads a provider again after turns on it finish (its call count moves), so a balance never
+ * stays at its pre-turn value while the other CLIs are left alone. A burst of turns makes one
+ * forced read, at most one per `TURN_REFRESH`.
  */
-function useRefreshAfterTurns(revision: number | undefined, refresh: () => void): void {
+function useRefreshAfterTurns(calls: string | null, refresh: (ids: ReadonlySet<string>) => void): void {
   const { client } = useGateway();
-  const seen = useRef<{ client: GatewayClient; revision: number } | null>(null);
+  const seen = useRef<{ client: GatewayClient; calls: Map<string, string> } | null>(null);
+  const pending = useRef(new Set<string>());
   const lastRead = useRef(0);
-  const [due, setDue] = useState(false);
+  const [due, setDue] = useState(0);
   useEffect(() => {
-    if (revision === undefined) return;
+    if (calls === null) return;
     const before = seen.current;
-    seen.current = { client, revision };
-    // The first revision of a client is where it starts, not a finished turn.
-    if (before?.client === client && before.revision !== revision) setDue(true);
-  }, [client, revision]);
+    const now = parseCalls(calls);
+    seen.current = { client, calls: now };
+    // The first usage of a client is where it starts, not a finished turn.
+    if (before?.client !== client) {
+      pending.current = new Set();
+      return;
+    }
+    let added = false;
+    for (const [id, count] of now) {
+      if (before.calls.get(id) === count || pending.current.has(id)) continue;
+      pending.current.add(id);
+      added = true;
+    }
+    if (added) setDue((n) => n + 1);
+  }, [client, calls]);
   useEffect(() => {
-    if (!due) return;
+    if (pending.current.size === 0) return;
     const timer = window.setTimeout(
       () => {
         lastRead.current = Date.now();
-        setDue(false);
-        refresh();
+        const ids = pending.current;
+        pending.current = new Set();
+        refresh(ids);
       },
       Math.max(0, lastRead.current + TURN_REFRESH - Date.now()),
     );
@@ -250,32 +293,44 @@ function useRefreshAfterTurns(revision: number | undefined, refresh: () => void)
 /** Grace after a window resets before reading it again, so the CLI already reports the refill. */
 const RESET_GRACE = 5_000;
 
+/** A reported reset: when one of provider `id`'s windows refills. */
+interface Reset {
+  id: string;
+  at: number;
+}
+
 /**
- * Reads again once each reported reset has passed, so a used-up meter refills on screen. Runs on
- * its own timer (re-armed at most a day apart, the longest wait browsers keep exact); each reset
- * triggers one read, then the next pending reset is scheduled whatever that read returns.
+ * Reads a provider again once one of its reported resets has passed, so a used-up meter refills
+ * on screen. Runs on its own timer (re-armed at most a day apart, the longest wait browsers keep
+ * exact); each reset triggers one read, then the next pending reset is scheduled whatever that
+ * read returns.
  */
-function useRefreshAfterResets(resets: readonly number[], refresh: () => void): void {
-  const handled = useRef(new Set<number>());
+function useRefreshAfterResets(resets: readonly Reset[], refresh: (ids: ReadonlySet<string>) => void): void {
+  const handled = useRef(new Set<string>());
   const [rearm, setRearm] = useState(0);
-  const key = [...new Set(resets)].sort((a, b) => a - b).join(",");
+  const key = [...new Set(resets.map(({ id, at }) => `${at}\t${id}`))].sort().join("\n");
   useEffect(() => {
-    const due = key
-      .split(",")
-      .filter(Boolean)
-      .map(Number)
-      .find((at) => !handled.current.has(at));
-    if (due === undefined) return;
-    const wait = due + RESET_GRACE - Date.now();
+    const pending = (key ? key.split("\n") : [])
+      .filter((entry) => !handled.current.has(entry))
+      .map((entry) => {
+        const tab = entry.indexOf("\t");
+        return { entry, at: Number(entry.slice(0, tab)), id: entry.slice(tab + 1) };
+      });
+    if (pending.length === 0) return;
+    const next = Math.min(...pending.map(({ at }) => at));
     const timer = window.setTimeout(
       () => {
-        if (Date.now() >= due + RESET_GRACE) {
-          handled.current.add(due);
-          refresh();
+        const now = Date.now();
+        const ids = new Set<string>();
+        for (const { entry, at, id } of pending) {
+          if (now < at + RESET_GRACE) continue;
+          handled.current.add(entry);
+          ids.add(id);
         }
+        if (ids.size > 0) refresh(ids);
         setRearm((n) => n + 1);
       },
-      Math.min(Math.max(0, wait), DAY),
+      Math.min(Math.max(0, next + RESET_GRACE - Date.now()), DAY),
     );
     return () => window.clearTimeout(timer);
   }, [key, rearm, refresh]);
@@ -499,7 +554,7 @@ export function QuotaPanel(): React.JSX.Element | null {
     targets,
     snapshot?.gateway_version ?? "",
   );
-  useRefreshAfterTurns(snapshot?.usage?.revision, refreshQuietly);
+  useRefreshAfterTurns(callsKey(snapshot?.usage), refreshQuietly);
 
   // Only rows of each provider's current account; another account's answer never shows.
   const current = (target: Target): Row | undefined =>
@@ -512,7 +567,7 @@ export function QuotaPanel(): React.JSX.Element | null {
   });
 
   let fetchedAt = Number.POSITIVE_INFINITY;
-  const resets: number[] = [];
+  const resets: Reset[] = [];
   for (const target of visible) {
     const quota = current(target)?.quota;
     if (!quota?.snapshot) continue;
@@ -521,7 +576,9 @@ export function QuotaPanel(): React.JSX.Element | null {
       for (const meter of group.meters) {
         const at = meter.resets_at_unix_ms;
         // A reset the answer already reflects needs no second read.
-        if (at != null && at > quota.fetched_at_unix_ms && meter.status !== "paused") resets.push(at);
+        if (at != null && at > quota.fetched_at_unix_ms && meter.status !== "paused") {
+          resets.push({ id: target.id, at });
+        }
       }
     }
   }
