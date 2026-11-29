@@ -245,6 +245,13 @@ mod tests {
         assert_eq!(err.kind(), QuotaFailureKind::Malformed);
         let err = parse_agy_usage(r#"{"status":"SUCCESS","response":"ok"}"#).unwrap_err();
         assert_eq!(err.kind(), QuotaFailureKind::Malformed);
+        // A verdict that is not a string is no success, and names no status of its own.
+        let err = parse_agy_usage(r#"{"status":42,"command":{"data":{"groups":[]}}}"#).unwrap_err();
+        assert_eq!(err.kind(), QuotaFailureKind::Upstream);
+        assert_eq!(
+            err.to_failure().message,
+            "`agy /usage` reported status UNKNOWN"
+        );
         assert_eq!(
             parse_agy_usage("").unwrap_err().kind(),
             QuotaFailureKind::Malformed
