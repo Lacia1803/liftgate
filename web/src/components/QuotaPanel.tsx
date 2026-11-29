@@ -8,7 +8,7 @@ import { formatDateTime } from "@/lib/format";
 import { useI18n } from "@/lib/i18n";
 import { isStatefulProvider } from "@/lib/provider";
 import { cn } from "@/lib/utils";
-import type { ProviderQuota, QuotaFailureKind, QuotaMeter } from "@/types/telemetry";
+import type { ProviderQuota, ProviderTelemetrySummary, QuotaFailureKind, QuotaMeter } from "@/types/telemetry";
 
 type QuotaText = ReturnType<typeof useI18n>["m"]["usage"]["quota"];
 type MeterTone = "ok" | "warn" | "err";
@@ -40,31 +40,74 @@ const AT_BAR = "col-[1/-1] row-[2] @min-[520px]:col-[2] @min-[520px]:row-[1]";
 const AT_VALUE = "col-[3] row-[1] text-right";
 const AT_RESET = "col-[2] row-[1] @min-[520px]:col-[4]";
 
-/**
- * One provider: its last answer (kept on screen while it is read again, and after a failed
- * re-read, which then shows as stale), or why the request failed.
- */
+/** A provider to read, and whose quota it is: the driver, sign-in and endpoint decide the account. */
+interface Target {
+  id: string;
+  account: string;
+}
+
+function accountOf(provider: ProviderTelemetrySummary): string {
+  return [provider.driver, provider.auth_source, provider.endpoint ?? ""].join("|");
+}
+
+/** Targets as a string, so a new snapshot object with the same providers reads nothing. */
+function targetsKey(providers: readonly ProviderTelemetrySummary[]): string {
+  return providers
+    .filter((p) => p.enabled && isStatefulProvider(p))
+    .map((p) => `${p.id}\t${accountOf(p)}`)
+    .join("\n");
+}
+
+function parseTargets(key: string): Target[] {
+  return key
+    ? key.split("\n").map((line) => {
+        const tab = line.indexOf("\t");
+        return { id: line.slice(0, tab), account: line.slice(tab + 1) };
+      })
+    : [];
+}
+
 interface Row {
+  /** The account `quota` belongs to; an answer for another account is never shown. */
+  account: string;
+  /** The answer on screen: the newest one, or the last good one while re-reads fail. */
   quota: ProviderQuota | null;
+  /** Why the newest read failed while `quota` is an older good answer. */
+  stale: string | null;
+  /** Why the newest request failed when there is no answer to show. */
+  requestError: string | null;
   /** The gateway has no quota source for this provider. */
   absent: boolean;
   loading: boolean;
-  requestError: string | null;
 }
 
-/** Last answer per gateway client and provider, so coming back to the view paints at once. */
-const remembered = new WeakMap<GatewayClient, Map<string, ProviderQuota>>();
+/**
+ * Failures that mean the account changed or has no plan quota here: an older answer must go.
+ * Any other failure (timeout, upstream, malformed) keeps the last good answer, marked stale.
+ */
+const ACCOUNT_GONE: ReadonlySet<QuotaFailureKind> = new Set(["not_installed", "signed_out", "unsupported"]);
 
-function memoryOf(client: GatewayClient): Map<string, ProviderQuota> {
-  let memory = remembered.get(client);
-  if (!memory) {
-    memory = new Map();
-    remembered.set(client, memory);
+/** What every mounted panel shares per gateway client. */
+interface ClientQuotas {
+  /** Generation of the newest request per provider: only its answer is committed. */
+  latest: Map<string, number>;
+  /** Last good answer per provider, so coming back to the view paints at once. */
+  memory: Map<string, { account: string; quota: ProviderQuota }>;
+}
+
+const perClient = new WeakMap<GatewayClient, ClientQuotas>();
+let generations = 0;
+
+function sharedOf(client: GatewayClient): ClientQuotas {
+  let state = perClient.get(client);
+  if (!state) {
+    state = { latest: new Map(), memory: new Map() };
+    perClient.set(client, state);
   }
-  return memory;
+  return state;
 }
 
-/** The gateway refused the credentials: an old answer must not stay on screen. */
+/** The gateway refused the credentials: nothing read with them may stay on screen. */
 function isAuthFailure(err: unknown): boolean {
   return err instanceof ApiError && (err.status === 401 || err.status === 403);
 }
@@ -72,79 +115,103 @@ function isAuthFailure(err: unknown): boolean {
 /**
  * Reads each provider on its own request, so a fast CLI is not held back by a slow one.
  * Re-reads after every finished turn (the gateway's short cache absorbs bursts) and on demand;
- * only the latest request per provider may write its row.
+ * only the newest request per provider, across every mounted panel, may commit its answer.
  */
-function useProviderQuotas(ids: readonly string[], revision: number) {
+function useProviderQuotas(targets: readonly Target[], revision: number) {
   const { client } = useGateway();
   const [rows, setRows] = useState<Record<string, Row>>({});
   const [unsupported, setUnsupported] = useState(false);
   const [forcing, setForcing] = useState(0);
   const clientRef = useRef(client);
-  /** Generation of the latest request per provider. */
-  const latest = useRef(new Map<string, number>());
-  /** Providers whose latest request is still outstanding. */
-  const busy = useRef(new Set<string>());
-  const nextGeneration = useRef(0);
+  /** Generation this panel awaits per provider, so it never asks twice at once. */
+  const busy = useRef(new Map<string, number>());
 
   // Declared before the read effect so a new client is reset before it is read.
   useEffect(() => {
     clientRef.current = client;
-    latest.current = new Map();
-    busy.current = new Set();
+    busy.current = new Map();
     setRows({});
     setUnsupported(false);
     setForcing(0);
   }, [client]);
 
   const read = useCallback(
-    (targets: readonly string[], force: boolean) => {
-      const memory = memoryOf(client);
-      const owns = (id: string, generation: number) =>
-        clientRef.current === client && latest.current.get(id) === generation;
-      for (const id of targets) {
+    (list: readonly Target[], force: boolean) => {
+      const { latest, memory } = sharedOf(client);
+      for (const { id, account } of list) {
         if (!force && busy.current.has(id)) continue;
-        const generation = ++nextGeneration.current;
-        latest.current.set(id, generation);
-        busy.current.add(id);
+        const generation = ++generations;
+        latest.set(id, generation);
+        busy.current.set(id, generation);
+        const owns = () => clientRef.current === client && latest.get(id) === generation;
+        const remembered = memory.get(id);
+        if (remembered && remembered.account !== account) memory.delete(id);
         if (force) setForcing((n) => n + 1);
-        setRows((prev) => ({
-          ...prev,
-          [id]: {
-            quota: prev[id]?.quota ?? memory.get(id) ?? null,
-            absent: false,
-            requestError: null,
-            loading: true,
-          },
-        }));
+        setRows((prev) => {
+          const same = prev[id]?.account === account ? prev[id] : undefined;
+          return {
+            ...prev,
+            [id]: {
+              account,
+              quota: same?.quota ?? (remembered?.account === account ? remembered.quota : null),
+              stale: same?.stale ?? null,
+              requestError: null,
+              absent: false,
+              loading: true,
+            },
+          };
+        });
         client
           .quota({ provider: id, refresh: force })
           .then(
             (report) => {
+              if (!owns()) return;
               const quota = report.providers.find((p) => p.provider_id === id) ?? null;
-              if (!owns(id, generation)) return;
-              if (quota) memory.set(id, quota);
-              else memory.delete(id);
-              setRows((prev) => ({ ...prev, [id]: { quota, absent: quota === null, loading: false, requestError: null } }));
+              const passing = !!quota?.error && !ACCOUNT_GONE.has(quota.error.kind);
+              if (quota?.snapshot) memory.set(id, { account, quota });
+              else if (!passing) memory.delete(id);
+              setRows((prev) => {
+                const before = prev[id]?.account === account ? prev[id]?.quota : null;
+                const keep = passing && before?.snapshot ? before : null;
+                return {
+                  ...prev,
+                  [id]: {
+                    account,
+                    quota: keep ?? quota,
+                    stale: keep ? (quota?.error?.message ?? null) : null,
+                    requestError: null,
+                    absent: quota === null,
+                    loading: false,
+                  },
+                };
+              });
             },
             (err: unknown) => {
-              if (!owns(id, generation)) return;
+              if (!owns()) return;
               if (isUnsupported(err)) setUnsupported(true);
-              const keep = !isAuthFailure(err);
-              if (!keep) memory.delete(id);
-              setRows((prev) => ({
-                ...prev,
-                [id]: {
-                  quota: keep ? (prev[id]?.quota ?? null) : null,
-                  absent: false,
-                  loading: false,
-                  requestError: errorMessage(err),
-                },
-              }));
+              const message = errorMessage(err);
+              const revoked = isAuthFailure(err);
+              if (revoked) memory.delete(id);
+              setRows((prev) => {
+                const before = prev[id]?.account === account ? prev[id]?.quota : null;
+                const keep = !revoked && before?.snapshot ? before : null;
+                return {
+                  ...prev,
+                  [id]: {
+                    account,
+                    quota: keep,
+                    stale: keep ? message : null,
+                    requestError: keep ? null : message,
+                    absent: false,
+                    loading: false,
+                  },
+                };
+              });
             },
           )
           .finally(() => {
             if (clientRef.current !== client) return;
-            if (latest.current.get(id) === generation) busy.current.delete(id);
+            if (busy.current.get(id) === generation) busy.current.delete(id);
             if (force) setForcing((n) => Math.max(0, n - 1));
           });
       }
@@ -152,13 +219,12 @@ function useProviderQuotas(ids: readonly string[], revision: number) {
     [client],
   );
 
-  const idsKey = ids.join("\n");
   useEffect(() => {
-    if (idsKey) read(idsKey.split("\n"), false);
-  }, [idsKey, revision, read]);
+    if (targets.length > 0) read(targets, false);
+  }, [targets, revision, read]);
   const refresh = useCallback(() => {
-    if (idsKey) read(idsKey.split("\n"), true);
-  }, [idsKey, read]);
+    if (targets.length > 0) read(targets, true);
+  }, [targets, read]);
 
   return { rows, unsupported, forcing: forcing > 0, refresh };
 }
@@ -169,7 +235,7 @@ const RESET_GRACE = 5_000;
 /**
  * Reads again once each reported reset has passed, so a used-up meter refills on screen. Runs on
  * its own timer (re-armed at most a day apart, the longest wait browsers keep exact); each reset
- * triggers one read.
+ * triggers one read, then the next pending reset is scheduled whatever that read returns.
  */
 function useRefreshAfterResets(resets: readonly number[], refresh: () => void): void {
   const handled = useRef(new Set<number>());
@@ -185,12 +251,11 @@ function useRefreshAfterResets(resets: readonly number[], refresh: () => void): 
     const wait = due + RESET_GRACE - Date.now();
     const timer = window.setTimeout(
       () => {
-        if (Date.now() < due + RESET_GRACE) {
-          setRearm((n) => n + 1);
-          return;
+        if (Date.now() >= due + RESET_GRACE) {
+          handled.current.add(due);
+          refresh();
         }
-        handled.current.add(due);
-        refresh();
+        setRearm((n) => n + 1);
       },
       Math.min(Math.max(0, wait), DAY),
     );
@@ -334,8 +399,8 @@ function ProviderRow({ id, row, now, t }: { id: string; row: Row | undefined; no
   const groups = snap?.groups.filter((g) => g.meters.length > 0) ?? [];
   const failure =
     quota?.error ?? (row?.requestError && !quota ? { kind: "request", message: row.requestError } : null);
-  // A failed re-read keeps the last answer on screen, marked as not current.
-  const stale = quota && row?.requestError ? row.requestError : null;
+  // A failed re-read keeps the last good answer on screen, marked as not current.
+  const stale = row?.stale ?? null;
 
   let body: React.ReactNode;
   if (failure) {
@@ -408,13 +473,11 @@ export function QuotaPanel(): React.JSX.Element | null {
   const { m } = useI18n();
   const t = m.usage.quota;
   const now = useMinuteClock();
-  const ids = useMemo(
-    () => (snapshot?.providers ?? []).filter((p) => p.enabled && isStatefulProvider(p)).map((p) => p.id),
-    [snapshot?.providers],
-  );
-  const { rows, unsupported, forcing, refresh } = useProviderQuotas(ids, snapshot?.usage?.revision ?? -1);
+  const key = targetsKey(snapshot?.providers ?? []);
+  const targets = useMemo(() => parseTargets(key), [key]);
+  const { rows, unsupported, forcing, refresh } = useProviderQuotas(targets, snapshot?.usage?.revision ?? -1);
 
-  const visible = ids.filter((id) => {
+  const visible = targets.map((target) => target.id).filter((id) => {
     const row = rows[id];
     if (row?.absent) return false;
     const kind = row?.quota?.error?.kind;

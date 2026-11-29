@@ -3580,8 +3580,11 @@ impl AcpBackend for FakeAgyBackend {
         Vec::new()
     }
 
-    fn agy_binary(&self) -> Option<std::path::PathBuf> {
-        Some(self.0.clone())
+    fn agy_launch(&self) -> Option<liftgate_server::acp_client::AgyLaunch> {
+        Some(liftgate_server::acp_client::AgyLaunch {
+            binary: self.0.clone(),
+            proxy: None,
+        })
     }
 
     async fn create_session(&self, system_append: &str) -> Result<SessionNewResult, AcpError> {
@@ -3715,15 +3718,21 @@ echo '{"status":"SUCCESS","command":{"data":{"groups":[{"name":"Gemini Models","
     assert_eq!(codex["error"]["kind"], "signed_out");
 
     let grok = &providers[2];
-    assert_eq!(grok["snapshot"]["plan"], "SuperGrok");
-    assert_eq!(
-        grok["snapshot"]["groups"][0]["meters"][0]["remaining"],
-        0.75
-    );
-    assert_eq!(
-        grok["snapshot"]["groups"][0]["meters"][0]["window_mins"],
-        10080
-    );
+    // The login gate reads the gateway's own environment: with `XAI_API_KEY` exported, `grok`
+    // would sign in with that key, so the CLI-login profile answers `unsupported` unstarted.
+    if std::env::var("XAI_API_KEY").is_ok_and(|key| !key.trim().is_empty()) {
+        assert_eq!(grok["error"]["kind"], "unsupported", "{grok}");
+    } else {
+        assert_eq!(grok["snapshot"]["plan"], "SuperGrok");
+        assert_eq!(
+            grok["snapshot"]["groups"][0]["meters"][0]["remaining"],
+            0.75
+        );
+        assert_eq!(
+            grok["snapshot"]["groups"][0]["meters"][0]["window_mins"],
+            10080
+        );
+    }
     assert_eq!(grok["cached"], false);
 
     let (_, again) = get("/api/telemetry/quota?provider=grok-acp").await;
@@ -3738,40 +3747,54 @@ echo '{"status":"SUCCESS","command":{"data":{"groups":[{"name":"Gemini Models","
     let (status, _) = get("/api/telemetry/quota?provider=bad%20id").await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 
-    // Browser requests must come from the dashboard origin, for plain reads and refreshes.
-    let with_origin = |uri: &'static str, origin: &'static str| {
+    // Browser requests must come from the dashboard, for plain reads and refreshes alike.
+    let browser = |uri: &'static str, headers: &'static [(&'static str, &'static str)]| {
         let router = router.clone();
         async move {
+            let mut req = Request::builder().uri(uri);
+            for (name, value) in headers {
+                req = req.header(*name, *value);
+            }
             router
-                .oneshot(
-                    Request::builder()
-                        .uri(uri)
-                        .header("host", "127.0.0.1:8787")
-                        .header("origin", origin)
-                        .body(Body::empty())
-                        .unwrap(),
-                )
+                .oneshot(req.body(Body::empty()).unwrap())
                 .await
                 .unwrap()
                 .status()
         }
     };
+    const LOOPBACK: (&str, &str) = ("host", "127.0.0.1:8787");
     for uri in [
         "/api/telemetry/quota",
         "/api/telemetry/quota?provider=grok-acp&refresh=1",
     ] {
+        for headers in [
+            &[LOOPBACK, ("origin", "https://evil.example")][..],
+            // No-CORS subresources and navigations carry no `Origin`.
+            &[LOOPBACK, ("sec-fetch-site", "cross-site")][..],
+            // DNS rebinding: a same-origin request to a keyless gateway under a foreign name.
+            &[
+                ("host", "rebind.example:8787"),
+                ("sec-fetch-site", "same-origin"),
+            ][..],
+        ] {
+            assert_eq!(
+                browser(uri, headers).await,
+                StatusCode::FORBIDDEN,
+                "{uri} {headers:?}"
+            );
+        }
+    }
+    for headers in [
+        // The dashboard served by the gateway itself.
+        &[LOOPBACK, ("sec-fetch-site", "same-origin")][..],
+        // The dashboard on its own `--ui-listen` port or the Vite dev server.
+        &[LOOPBACK, ("origin", "http://127.0.0.1:5173")][..],
+        &[LOOPBACK, ("origin", "http://127.0.0.1:8787")][..],
+    ] {
         assert_eq!(
-            with_origin(uri, "https://evil.example").await,
-            StatusCode::FORBIDDEN,
-            "{uri}"
+            browser("/api/telemetry/quota?provider=grok-acp", headers).await,
+            StatusCode::OK,
+            "{headers:?}"
         );
     }
-    assert_eq!(
-        with_origin(
-            "/api/telemetry/quota?provider=grok-acp",
-            "http://127.0.0.1:8787"
-        )
-        .await,
-        StatusCode::OK
-    );
 }

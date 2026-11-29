@@ -14,8 +14,28 @@ use liftgate_types::quota::{QuotaFailure, QuotaFailureKind};
 use serde_json::error::Category;
 use thiserror::Error;
 
-/// Longest status token kept from a CLI's own verdict (`agy` `status`).
-const MAX_STATUS_CHARS: usize = 32;
+/// Status values a CLI verdict (`agy` `status`) is reported with: the gRPC canonical codes and
+/// the generic failure words. Anything else becomes `UNKNOWN`, because a free-form value can
+/// be an account id or a token.
+const KNOWN_STATUSES: [&str; 17] = [
+    "ERROR",
+    "FAILED",
+    "FAILURE",
+    "CANCELLED",
+    "UNKNOWN",
+    "INVALID_ARGUMENT",
+    "DEADLINE_EXCEEDED",
+    "NOT_FOUND",
+    "ALREADY_EXISTS",
+    "PERMISSION_DENIED",
+    "RESOURCE_EXHAUSTED",
+    "FAILED_PRECONDITION",
+    "ABORTED",
+    "OUT_OF_RANGE",
+    "UNIMPLEMENTED",
+    "INTERNAL",
+    "UNAVAILABLE",
+];
 
 /// Why reading a provider's plan quota failed.
 #[derive(Debug, Error)]
@@ -66,8 +86,8 @@ pub enum QuotaError {
     #[error("{what} reported status {status}")]
     Reported {
         what: &'static str,
-        /// The CLI's status token when it is one (`[A-Za-z0-9_-]`), `UNKNOWN` otherwise.
-        status: String,
+        /// One of the known status values, `UNKNOWN` for anything else.
+        status: &'static str,
     },
 
     #[error("unexpected quota response: {what}")]
@@ -121,18 +141,19 @@ impl QuotaError {
         }
     }
 
-    /// A CLI's own non-success verdict. Only a bare status token is kept; anything else
-    /// (free text that could carry account data) becomes `UNKNOWN`.
+    /// A CLI's own non-success verdict, kept only as one of the known status values
+    /// (`UNAUTHENTICATED` means signed out); anything else becomes `UNKNOWN`.
     pub(crate) fn reported(what: &'static str, status: &str) -> Self {
         let status = status.trim();
-        let is_token = !status.is_empty()
-            && status.len() <= MAX_STATUS_CHARS
-            && status
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'));
+        if status.eq_ignore_ascii_case("UNAUTHENTICATED") {
+            return Self::SignedOut;
+        }
         Self::Reported {
             what,
-            status: if is_token { status } else { "UNKNOWN" }.to_owned(),
+            status: KNOWN_STATUSES
+                .into_iter()
+                .find(|known| known.eq_ignore_ascii_case(status))
+                .unwrap_or("UNKNOWN"),
         }
     }
 
@@ -202,16 +223,24 @@ mod tests {
     }
 
     #[test]
-    fn only_bare_status_tokens_are_kept() {
-        let err = QuotaError::reported("`agy /usage`", "ERROR");
+    fn only_known_status_values_are_kept() {
+        let err = QuotaError::reported("`agy /usage`", "error");
         assert_eq!(
             err.to_failure().message,
             "`agy /usage` reported status ERROR"
         );
-        let err = QuotaError::reported("`agy /usage`", "token sk-1 expired for a@b.c");
+        // Token-shaped and free-form values alike are never repeated.
+        for raw in ["acct_8f3a2b", "sk-1", "token sk-1 expired for a@b.c"] {
+            assert_eq!(
+                QuotaError::reported("`agy /usage`", raw)
+                    .to_failure()
+                    .message,
+                "`agy /usage` reported status UNKNOWN"
+            );
+        }
         assert_eq!(
-            err.to_failure().message,
-            "`agy /usage` reported status UNKNOWN"
+            QuotaError::reported("`agy /usage`", "UNAUTHENTICATED").kind(),
+            QuotaFailureKind::SignedOut
         );
     }
 

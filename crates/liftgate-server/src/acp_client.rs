@@ -47,13 +47,21 @@ use crate::{
 
 const MAX_STDERR_LINES: usize = 100;
 
+/// How a backend launches `agy`, so `agy /usage` quota reads run the same program behind the
+/// same proxy as its turns.
+#[derive(Clone, Debug)]
+pub struct AgyLaunch {
+    pub binary: PathBuf,
+    pub proxy: Option<ProxyUrl>,
+}
+
 /// Static-dispatch trait abstracting ACP agent operations so HTTP handlers & session pooling
 /// run with zero `dyn` overhead and deterministic mockability in tests.
 pub trait AcpBackend: Send + Sync + 'static {
     fn available_models(&self) -> Vec<AvailableModel>;
 
-    /// The `agy` executable this backend runs, reused for `agy /usage` quota reads.
-    fn agy_binary(&self) -> Option<PathBuf> {
+    /// How this backend starts `agy acp`, reused for `agy /usage` quota reads.
+    fn agy_launch(&self) -> Option<AgyLaunch> {
         None
     }
 
@@ -161,8 +169,8 @@ impl<T: AcpBackend> AcpBackend for Option<T> {
             .map_or_else(Vec::new, AcpBackend::available_models)
     }
 
-    fn agy_binary(&self) -> Option<PathBuf> {
-        self.as_ref().and_then(AcpBackend::agy_binary)
+    fn agy_launch(&self) -> Option<AgyLaunch> {
+        self.as_ref().and_then(AcpBackend::agy_launch)
     }
 
     fn refresh_models_if_empty(&self) -> impl Future<Output = Vec<AvailableModel>> + Send {
@@ -1077,8 +1085,11 @@ impl AcpBackend for Arc<LiveAcpClient> {
         self.models_rx.borrow().to_vec()
     }
 
-    fn agy_binary(&self) -> Option<PathBuf> {
-        Some(self.cfg.binary_path.clone())
+    fn agy_launch(&self) -> Option<AgyLaunch> {
+        Some(AgyLaunch {
+            binary: self.cfg.binary_path.clone(),
+            proxy: self.cfg.agy_proxy.clone(),
+        })
     }
 
     async fn refresh_models_if_empty(&self) -> Vec<AvailableModel> {

@@ -65,8 +65,9 @@ struct UsageBucket {
 }
 
 /// Parses `agy /usage` JSON. The result object may follow log lines, so every line that starts
-/// a JSON object is tried, last first. A non-success verdict keeps only its status token: the
-/// CLI's own wording can carry account details.
+/// a JSON object is tried, last first. The last verdict is authoritative: a non-success status
+/// fails the read even when data came with it, and keeps only a known status value (the CLI's
+/// own wording can carry account details).
 pub fn parse_agy_usage(stdout: &str) -> Result<QuotaSnapshot, QuotaError> {
     let trimmed = stdout.trim();
     let candidates = std::iter::once(trimmed).chain(
@@ -76,7 +77,6 @@ pub fn parse_agy_usage(stdout: &str) -> Result<QuotaSnapshot, QuotaError> {
             .map(str::trim)
             .filter(|l| l.starts_with('{')),
     );
-    let mut reported: Option<QuotaError> = None;
     let mut last_decode: Option<serde_json::Error> = None;
     for candidate in candidates {
         let envelope = match serde_json::from_str::<UsageEnvelope>(candidate) {
@@ -86,19 +86,16 @@ pub fn parse_agy_usage(stdout: &str) -> Result<QuotaSnapshot, QuotaError> {
                 continue;
             }
         };
-        if let Some(data) = envelope.command.and_then(|c| c.data) {
-            return Ok(snapshot_from(data));
-        }
         if let Some(status) = envelope
             .status
             .as_deref()
-            .filter(|s| !s.eq_ignore_ascii_case("success"))
+            .filter(|s| !s.trim().eq_ignore_ascii_case("success"))
         {
-            reported = reported.or_else(|| Some(QuotaError::reported("`agy /usage`", status)));
+            return Err(QuotaError::reported("`agy /usage`", status));
         }
-    }
-    if let Some(err) = reported {
-        return Err(err);
+        if let Some(data) = envelope.command.and_then(|c| c.data) {
+            return Ok(snapshot_from(data));
+        }
     }
     Err(QuotaError::Malformed {
         what: "`agy /usage` printed no quota groups",
@@ -229,6 +226,12 @@ mod tests {
             "`agy /usage` reported status ERROR"
         );
         assert_eq!(err.kind(), QuotaFailureKind::Upstream);
+        // A failure verdict wins over the data next to it.
+        let err =
+            parse_agy_usage(r#"{"status":"ERROR","command":{"data":{"groups":[]}}}"#).unwrap_err();
+        assert_eq!(err.kind(), QuotaFailureKind::Upstream);
+        let err = parse_agy_usage(r#"{"status":"UNAUTHENTICATED"}"#).unwrap_err();
+        assert_eq!(err.kind(), QuotaFailureKind::SignedOut);
         let err = parse_agy_usage(r#"{"status":"SUCCESS","response":"ok"}"#).unwrap_err();
         assert_eq!(err.kind(), QuotaFailureKind::Malformed);
         assert_eq!(

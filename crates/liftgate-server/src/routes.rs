@@ -5112,7 +5112,7 @@ async fn handle_get_quota<B: AcpBackend>(
         return err.into_openai_response();
     }
     // Every read may start provider CLIs, so a cross-origin page must not trigger one.
-    if !provider_mutation_origin_ok(&headers, state.config.api_key.is_some()) {
+    if !dashboard_origin_ok(&headers, state.config.api_key.is_some()) {
         return forbidden_origin_response();
     }
     let only = match query_param(&uri, "provider") {
@@ -5125,7 +5125,7 @@ async fn handle_get_quota<B: AcpBackend>(
     let force =
         query_param(&uri, "refresh").is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
     let ctx = crate::quota::QuotaContext {
-        agy_binary: state.backend.agy_binary(),
+        agy: state.backend.agy_launch(),
         cwd: state
             .config
             .isolated_session_cwd
@@ -5755,7 +5755,7 @@ async fn handle_set_active_provider<B: AcpBackend>(
     State(state): State<AppState<B>>,
     http_req: Request,
 ) -> Response {
-    if !provider_mutation_origin_ok(http_req.headers(), state.config.api_key.is_some()) {
+    if !dashboard_origin_ok(http_req.headers(), state.config.api_key.is_some()) {
         return forbidden_origin_response();
     }
     let payload: SetActiveProviderPayload =
@@ -5777,7 +5777,7 @@ async fn handle_set_optimization_policy<B: AcpBackend>(
     State(state): State<AppState<B>>,
     http_req: Request,
 ) -> Response {
-    if !provider_mutation_origin_ok(http_req.headers(), state.config.api_key.is_some()) {
+    if !dashboard_origin_ok(http_req.headers(), state.config.api_key.is_some()) {
         return forbidden_origin_response();
     }
     let payload: SetOptimizationPayload = match read_authenticated_json_body(&state, http_req).await
@@ -5863,22 +5863,17 @@ async fn handle_reload_providers<B: AcpBackend>(
     }
 }
 
-/// Browser requests that change provider state must be same-origin, and without a gateway API
-/// key the host must be loopback or an IP literal (defeats cross-site forms and DNS rebinding that
-/// could re-point an endpoint at an attacker while keeping a stored key). Non-browser clients
-/// send no `Origin` and are unaffected.
-fn provider_mutation_origin_ok(headers: &HeaderMap, api_key_configured: bool) -> bool {
-    let Some(origin) = headers
-        .get(axum::http::header::ORIGIN)
-        .and_then(|v| v.to_str().ok())
-    else {
-        return true;
-    };
-    let host = headers
-        .get(axum::http::header::HOST)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or_default();
-    let origin_authority = origin.split_once("://").map_or("", |(_, rest)| rest);
+/// Browser requests to provider endpoints (state changes, and quota reads that start provider
+/// CLIs) must come from the dashboard: loopback pages may talk to a loopback gateway on any port
+/// (the dashboard can run on its own `--ui-listen` port or the Vite dev server), other pages
+/// only to their own authority. Without a gateway API key the host must also be loopback or an
+/// IP literal, which defeats DNS rebinding. Browsers omit `Origin` on same-origin `GET`s,
+/// navigations and no-CORS subresources; then `Sec-Fetch-Site` tells them apart, `cross-site`
+/// is rejected and the host rule still applies. Clients that send neither header (`curl`,
+/// `lg`) are not browsers and pass.
+fn dashboard_origin_ok(headers: &HeaderMap, api_key_configured: bool) -> bool {
+    let header = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
+    let host = header("host").unwrap_or_default();
     let hostname = |authority: &str| -> String {
         let without_port = match authority.rsplit_once(':') {
             Some((h, port)) if port.bytes().all(|b| b.is_ascii_digit()) => h,
@@ -5891,12 +5886,22 @@ fn provider_mutation_origin_ok(headers: &HeaderMap, api_key_configured: bool) ->
             || h.parse::<std::net::IpAddr>()
                 .is_ok_and(|ip| ip.is_loopback())
     };
-    let (origin_host, host_name) = (hostname(origin_authority), hostname(host));
-    if is_loopback(&origin_host) && is_loopback(&host_name) {
+    let host_name = hostname(host);
+    let host_trusted = api_key_configured
+        || is_loopback(&host_name)
+        || host_name.parse::<std::net::IpAddr>().is_ok();
+    let Some(origin) = header("origin") else {
+        return match header("sec-fetch-site") {
+            None => true,
+            Some(site) if site.eq_ignore_ascii_case("cross-site") => false,
+            Some(_) => host_trusted,
+        };
+    };
+    let origin_authority = origin.split_once("://").map_or("", |(_, rest)| rest);
+    if is_loopback(&hostname(origin_authority)) && is_loopback(&host_name) {
         return true;
     }
-    origin_authority.eq_ignore_ascii_case(host)
-        && (api_key_configured || host_name.parse::<std::net::IpAddr>().is_ok())
+    origin_authority.eq_ignore_ascii_case(host) && host_trusted
 }
 
 fn forbidden_origin_response() -> Response {
@@ -5982,7 +5987,7 @@ async fn handle_upsert_provider<B: AcpBackend>(
     State(state): State<AppState<B>>,
     http_req: Request,
 ) -> Response {
-    if !provider_mutation_origin_ok(http_req.headers(), state.config.api_key.is_some()) {
+    if !dashboard_origin_ok(http_req.headers(), state.config.api_key.is_some()) {
         return forbidden_origin_response();
     }
     let payload: UpsertProviderPayload = match read_authenticated_json_body(&state, http_req).await
@@ -6014,7 +6019,7 @@ async fn handle_remove_provider<B: AcpBackend>(
     State(state): State<AppState<B>>,
     http_req: Request,
 ) -> Response {
-    if !provider_mutation_origin_ok(http_req.headers(), state.config.api_key.is_some()) {
+    if !dashboard_origin_ok(http_req.headers(), state.config.api_key.is_some()) {
         return forbidden_origin_response();
     }
     let payload: TestProviderPayload = match read_authenticated_json_body(&state, http_req).await {
@@ -6045,7 +6050,7 @@ async fn handle_set_provider_enabled<B: AcpBackend>(
     State(state): State<AppState<B>>,
     http_req: Request,
 ) -> Response {
-    if !provider_mutation_origin_ok(http_req.headers(), state.config.api_key.is_some()) {
+    if !dashboard_origin_ok(http_req.headers(), state.config.api_key.is_some()) {
         return forbidden_origin_response();
     }
     let payload: SetProviderEnabledPayload =

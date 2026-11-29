@@ -17,6 +17,7 @@ use liftgate_types::{
 use tokio::task::JoinSet;
 
 use crate::{
+    acp_client::AgyLaunch,
     platform::acp_child_env,
     provider_runtime::{ProviderRuntimeRegistry, stateful_child_env},
 };
@@ -24,8 +25,8 @@ use crate::{
 /// What a quota read needs from the running gateway besides the registry.
 #[derive(Clone, Debug)]
 pub struct QuotaContext {
-    /// The `agy` binary the gateway already resolved for its ACP backend.
-    pub agy_binary: Option<PathBuf>,
+    /// How the gateway's live `agy acp` child was started (binary and proxy), when it runs.
+    pub agy: Option<AgyLaunch>,
     /// Isolated empty session directory every provider child runs in.
     pub cwd: PathBuf,
     pub limits: QuotaLimits,
@@ -131,7 +132,7 @@ fn resolve_program(
 ) -> PathBuf {
     let default_name = profile.driver.default_binary_name().unwrap_or("agy");
     let agy = matches!(driver, QuotaDriver::Agy(_))
-        .then(|| ctx.agy_binary.clone())
+        .then(|| ctx.agy.as_ref().map(|launch| launch.binary.clone()))
         .flatten();
     agy.or_else(|| profile.command.clone())
         .or_else(|| which_in_path(default_name))
@@ -154,6 +155,11 @@ fn build_probe(
     };
     let (env_set, env_remove) = match driver {
         QuotaDriver::Agy(_) => {
+            // `agy acp` runs behind the proxy it was started with, whatever the profile says.
+            let proxy = ctx
+                .agy
+                .as_ref()
+                .map_or(proxy, |launch| launch.proxy.as_ref());
             let child = acp_child_env(proxy);
             (
                 child
@@ -164,7 +170,8 @@ fn build_probe(
                 child.remove.into_iter().map(str::to_owned).collect(),
             )
         }
-        // The turn child's environment without a key: API-key logins never get here.
+        // The turn child's environment minus the key: an API-key login answers `unsupported`
+        // before anything starts.
         QuotaDriver::Codex(_) | QuotaDriver::Grok(_) => {
             (stateful_child_env(profile, None, proxy), Vec::new())
         }
@@ -189,7 +196,10 @@ mod tests {
 
     fn ctx() -> QuotaContext {
         QuotaContext {
-            agy_binary: Some(PathBuf::from("/opt/agy")),
+            agy: Some(AgyLaunch {
+                binary: PathBuf::from("/opt/agy"),
+                proxy: None,
+            }),
             cwd: PathBuf::from("/tmp/iso"),
             limits: QuotaLimits::default(),
         }
@@ -214,6 +224,52 @@ mod tests {
         assert!(probe.env_remove.iter().any(|k| k == "HTTPS_PROXY"));
         assert_eq!(probe.cwd, PathBuf::from("/tmp/iso"));
         assert_eq!(probe.login, ProbeLogin::Cli);
+    }
+
+    #[test]
+    fn agy_uses_the_live_backend_proxy_over_the_profile() {
+        let agy = profile("agy", ProviderDriverKind::AgyAcp);
+        let gateway = ProxyUrl::try_new("http://127.0.0.1:7890").ok();
+        let profile_proxy = ProxyUrl::try_new("http://10.0.0.1:3128").ok();
+        let mut live = ctx();
+        if let Some(launch) = live.agy.as_mut() {
+            launch.proxy = gateway.clone();
+        }
+        let probe = build_probe(
+            QuotaDriver::Agy(AgyUsage),
+            &agy,
+            profile_proxy.as_ref(),
+            &live,
+            no_env,
+        );
+        let https = probe.env.iter().find(|(k, _)| k == "HTTPS_PROXY");
+        assert_eq!(
+            https.map(|(_, v)| v.as_str()),
+            Some("http://127.0.0.1:7890")
+        );
+
+        // A backend started without a proxy stays direct even if the profile names one.
+        let probe = build_probe(
+            QuotaDriver::Agy(AgyUsage),
+            &agy,
+            profile_proxy.as_ref(),
+            &ctx(),
+            no_env,
+        );
+        assert!(probe.env.iter().all(|(k, _)| k != "HTTPS_PROXY"));
+        assert!(probe.env_remove.iter().any(|k| k == "HTTPS_PROXY"));
+
+        // Without a live backend (no `agy acp` running) the profile's proxy applies.
+        let none = QuotaContext { agy: None, ..ctx() };
+        let probe = build_probe(
+            QuotaDriver::Agy(AgyUsage),
+            &agy,
+            profile_proxy.as_ref(),
+            &none,
+            no_env,
+        );
+        let https = probe.env.iter().find(|(k, _)| k == "HTTPS_PROXY");
+        assert_eq!(https.map(|(_, v)| v.as_str()), Some("http://10.0.0.1:3128"));
     }
 
     #[test]

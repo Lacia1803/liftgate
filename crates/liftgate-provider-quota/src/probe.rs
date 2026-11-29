@@ -153,8 +153,9 @@ impl QuotaSource for AgyUsage {
         }
         match parsed {
             // A failing CLI that still printed its JSON verdict explains itself best.
-            Ok(_) | Err(QuotaError::Reported { .. }) => parsed,
-            Err(_) => Err(out.exit_error(probe)),
+            Err(err @ (QuotaError::Reported { .. } | QuotaError::SignedOut)) => Err(err),
+            // A failed run never counts as an answer, whatever it printed.
+            Ok(_) | Err(_) => Err(out.exit_error(probe)),
         }
     }
 }

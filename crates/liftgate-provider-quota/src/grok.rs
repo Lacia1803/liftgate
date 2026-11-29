@@ -55,7 +55,17 @@ fn number(value: Option<&Value>) -> Option<f64> {
     }
 }
 
+/// A proto3 JSON scalar, which the backend omits when it is zero: absent (or `null`) is `0`,
+/// while a present value that is not a number is `None`, never silently zero.
+fn proto_scalar(value: Option<&Value>) -> Option<f64> {
+    match value {
+        None | Some(Value::Null) => Some(0.0),
+        Some(value) => number(Some(value)),
+    }
+}
+
 /// Converts `_x.ai/billing` into a plan-period meter plus an optional pay-as-you-go cap meter.
+/// A usage value it cannot read leaves that meter's remaining share unknown.
 pub fn parse_grok_billing(result: Value) -> Result<QuotaSnapshot, QuotaError> {
     let parsed: BillingResponse = serde_json::from_value(result)
         .map_err(|e| QuotaError::malformed("`_x.ai/billing` result", &e))?;
@@ -65,11 +75,9 @@ pub fn parse_grok_billing(result: Value) -> Result<QuotaSnapshot, QuotaError> {
     })?;
 
     let mut meters = Vec::with_capacity(2);
-    // The backend answers in proto3 JSON, which omits zero scalars: an absent
-    // `creditUsagePercent` means 0% used, exactly as Grok's own `/usage` shows it.
-    let period_remaining = RemainingFraction::from_used_percent(
-        number(config.credit_usage_percent.as_ref()).unwrap_or(0.0),
-    );
+    // An absent `creditUsagePercent` means 0% used, exactly as Grok's own `/usage` shows it.
+    let period_remaining = proto_scalar(config.credit_usage_percent.as_ref())
+        .and_then(RemainingFraction::from_used_percent);
     let period_kind = config
         .current_period
         .as_ref()
@@ -102,9 +110,8 @@ pub fn parse_grok_billing(result: Value) -> Result<QuotaSnapshot, QuotaError> {
         let used = config
             .on_demand_used
             .as_ref()
-            .and_then(|w| number(w.val.as_ref()))
-            .unwrap_or(0.0);
-        let remaining = RemainingFraction::saturating(1.0 - used / cap);
+            .map_or(Some(0.0), |w| proto_scalar(w.val.as_ref()));
+        let remaining = used.and_then(|used| RemainingFraction::saturating(1.0 - used / cap));
         meters.push(QuotaMeter {
             id: "on_demand".to_owned(),
             label: Some("Pay as you go".to_owned()),
@@ -171,5 +178,22 @@ mod tests {
         assert_eq!(meters[1].status, MeterStatus::Exhausted);
         assert_eq!(meters[1].resets_at_unix_ms, Some(1_798_675_200_000));
         assert!(parse_grok_billing(json!({"subscription_tier": "x"})).is_err());
+    }
+
+    #[test]
+    fn an_unreadable_usage_value_is_unknown_not_unused() {
+        let snap = parse_grok_billing(json!({"config":{"creditUsagePercent":"n/a","onDemandCap":{"val":100},"onDemandUsed":{"val":[1]}}})).unwrap();
+        let meters = &snap.groups[0].meters;
+        assert_eq!(meters[0].remaining, None);
+        assert_eq!(meters[0].status, MeterStatus::Active);
+        assert_eq!(meters[1].remaining, None);
+        // An omitted wrapper value is proto3's zero.
+        let snap =
+            parse_grok_billing(json!({"config":{"onDemandCap":{"val":100},"onDemandUsed":{}}}))
+                .unwrap();
+        assert_eq!(
+            snap.groups[0].meters[1].remaining,
+            Some(RemainingFraction::FULL)
+        );
     }
 }

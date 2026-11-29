@@ -211,12 +211,16 @@ impl RpcSession {
                 }
             }
         };
-        timeout_at(self.deadline, answer)
+        let answer = timeout_at(self.deadline, answer)
             .await
             .map_err(|_| QuotaError::Timeout {
                 after: self.timeout,
-            })?
-            .map_err(|err| self.rpc_error(method, err))
+            })?;
+        // A CLI past its output budget fails the read even if this answer squeezed in first.
+        if self.tripped.load(Ordering::Acquire) {
+            return Err(QuotaError::OutputTooLarge { limit: self.limit });
+        }
+        answer.map_err(|err| self.rpc_error(method, err))
     }
 
     pub async fn notify(&self, method: &'static str, params: Value) -> Result<(), QuotaError> {

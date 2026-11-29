@@ -13,6 +13,9 @@ All notable changes to this project will be documented in this file.
 
 Thanks to @Lacia1803 for the idea and the first implementation, reading Antigravity's `/usage` through its official CLI (#35).
 
+### Security
+- The same-origin guard of the provider endpoints, now shared by the quota endpoint, also covers browser requests that carry no `Origin`: `Sec-Fetch-Site: cross-site` (no-CORS subresources, cross-site navigations) is rejected, and a keyless gateway refuses browser requests addressed to a DNS name (DNS rebinding).
+
 ## [0.3.2] - 2026-11-30
 
 ### Fixed
