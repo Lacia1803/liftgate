@@ -100,6 +100,8 @@ export interface ProviderTelemetrySummary {
   fast_model?: string | null;
   title_model?: string | null;
   spill_enabled: boolean;
+  /** Opaque; changes whenever a setting deciding the provider's account changes (0.3.3+). */
+  launch_revision?: string | null;
 }
 
 /** Credential source of a provider profile (the key itself is never sent to the dashboard). */
@@ -1121,8 +1123,10 @@ export interface ProviderQuota {
   provider_id: string;
   display_name: string;
   driver: ProviderDriverKind;
+  /** When `snapshot` (or, without one, the failure) was read. */
   fetched_at_unix_ms: number;
   cached: boolean;
+  /** With `error` too: the newest read failed for a passing reason and this is the last good answer. */
   snapshot?: QuotaSnapshot | null;
   error?: { kind: QuotaFailureKind; message: string } | null;
 }

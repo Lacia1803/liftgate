@@ -172,12 +172,16 @@ pub struct QuotaFailure {
 }
 
 /// Quota of one configured provider.
+///
+/// `snapshot` alone is a current answer and `error` alone a failed read. Both together mean
+/// the newest read failed for a passing reason (`timeout`, `upstream`) and `snapshot` is the
+/// same probe's last good answer, read at `fetched_at_unix_ms`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ProviderQuota {
     pub provider_id: String,
     pub display_name: String,
     pub driver: ProviderDriverKind,
-    /// When the answer was obtained from the provider (unix ms).
+    /// When `snapshot` (or, without one, the failure) was obtained from the provider (unix ms).
     pub fetched_at_unix_ms: u64,
     /// Served from the gateway's short-lived cache.
     #[serde(default)]

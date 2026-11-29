@@ -893,6 +893,11 @@ pub struct ProviderTelemetrySummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title_model: Option<String>,
     pub spill_enabled: bool,
+    /// Opaque value that changes whenever a setting deciding which account the provider signs
+    /// in to changes (driver, command, arguments, auth source, endpoint). Keyed per gateway
+    /// process, so it reveals none of them; absent on gateways older than 0.3.3.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_revision: Option<String>,
 }
 
 /// Request-time readiness of a configured provider, shared by `lg provider`, `lg top` and the dashboard.

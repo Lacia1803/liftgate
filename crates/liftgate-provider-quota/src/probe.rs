@@ -229,9 +229,24 @@ impl QuotaSource for GrokBilling {
                 }),
             )
             .await?;
-        parse_grok_billing(rpc.request("_x.ai/billing", json!({})).await?)
+        let billing = rpc
+            .request("_x.ai/billing", json!({}))
+            .await
+            .map_err(|err| match err {
+                // ACP's "Authentication required": `grok` has no account to bill.
+                QuotaError::Rpc {
+                    code: ACP_AUTH_REQUIRED,
+                    ..
+                } => QuotaError::SignedOut,
+                other => other,
+            })?;
+        parse_grok_billing(billing)
     }
 }
+
+/// The ACP error code for "Authentication required" (`grok agent stdio` only; other JSON-RPC
+/// servers use `-32000` for anything).
+const ACP_AUTH_REQUIRED: i64 = -32000;
 
 /// The quota source of each stateful provider driver.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -443,6 +458,13 @@ mod tests {
             failure.message,
             "`_x.ai/billing` failed with JSON-RPC error -32603"
         );
+
+        // ACP's "Authentication required" means signed out (a lasting state, not a hiccup).
+        let signed_out = r#"read -r a; echo '{"jsonrpc":"2.0","id":1,"result":{}}'; read -r b; echo '{"jsonrpc":"2.0","id":2,"error":{"code":-32000,"message":"Authentication required"}}'; sleep 5"#;
+        let err = read_quota(&GrokBilling, &probe("/bin/sh", &["-c", signed_out]))
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), QuotaFailureKind::SignedOut);
     }
 
     #[cfg(unix)]

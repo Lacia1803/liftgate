@@ -5111,8 +5111,17 @@ async fn handle_get_quota<B: AcpBackend>(
     if let Err(err) = check_auth_with_query(&headers, &uri, state.config.api_key.as_deref()) {
         return err.into_openai_response();
     }
-    // Every read may start provider CLIs, so a cross-origin page must not trigger one.
-    if !dashboard_origin_ok(&headers, state.config.api_key.is_some()) {
+    // Every read may start provider CLIs and returns account data, so a cross-origin page must
+    // not trigger one. Browsers send `GET`s without `Origin` (and to a plain-HTTP host without
+    // `Sec-Fetch-*`), so a keyless gateway also requires a host DNS rebinding cannot reach,
+    // whoever asks.
+    let keyed = state.config.api_key.is_some();
+    let host = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .or_else(|| uri.authority().map(|a| a.as_str()))
+        .unwrap_or_default();
+    if !(keyed || rebinding_safe_host(host)) || !dashboard_origin_ok(&headers, keyed) {
         return forbidden_origin_response();
     }
     let only = match query_param(&uri, "provider") {
@@ -5874,22 +5883,8 @@ async fn handle_reload_providers<B: AcpBackend>(
 fn dashboard_origin_ok(headers: &HeaderMap, api_key_configured: bool) -> bool {
     let header = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
     let host = header("host").unwrap_or_default();
-    let hostname = |authority: &str| -> String {
-        let without_port = match authority.rsplit_once(':') {
-            Some((h, port)) if port.bytes().all(|b| b.is_ascii_digit()) => h,
-            _ => authority,
-        };
-        without_port.trim_matches(['[', ']']).to_ascii_lowercase()
-    };
-    let is_loopback = |h: &str| {
-        h == "localhost"
-            || h.parse::<std::net::IpAddr>()
-                .is_ok_and(|ip| ip.is_loopback())
-    };
-    let host_name = hostname(host);
-    let host_trusted = api_key_configured
-        || is_loopback(&host_name)
-        || host_name.parse::<std::net::IpAddr>().is_ok();
+    let host_name = authority_host(host);
+    let host_trusted = api_key_configured || rebinding_safe_host(host);
     let Some(origin) = header("origin") else {
         return match header("sec-fetch-site") {
             None => true,
@@ -5898,10 +5893,32 @@ fn dashboard_origin_ok(headers: &HeaderMap, api_key_configured: bool) -> bool {
         };
     };
     let origin_authority = origin.split_once("://").map_or("", |(_, rest)| rest);
-    if is_loopback(&hostname(origin_authority)) && is_loopback(&host_name) {
+    if is_loopback_host(&authority_host(origin_authority)) && is_loopback_host(&host_name) {
         return true;
     }
     origin_authority.eq_ignore_ascii_case(host) && host_trusted
+}
+
+/// The lowercase host of an `authority` (`host[:port]`, IPv6 without brackets).
+fn authority_host(authority: &str) -> String {
+    let without_port = match authority.rsplit_once(':') {
+        Some((h, port)) if port.bytes().all(|b| b.is_ascii_digit()) => h,
+        _ => authority,
+    };
+    without_port.trim_matches(['[', ']']).to_ascii_lowercase()
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    host == "localhost"
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+/// A loopback or IP-literal `authority`: a page served under another name cannot rebind to it.
+fn rebinding_safe_host(authority: &str) -> bool {
+    let host = authority_host(authority);
+    is_loopback_host(&host) || host.parse::<std::net::IpAddr>().is_ok()
 }
 
 fn forbidden_origin_response() -> Response {

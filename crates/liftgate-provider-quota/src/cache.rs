@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use liftgate_types::quota::{QuotaFailure, QuotaFailureKind, QuotaSnapshot};
-use tokio::sync::watch;
+use tokio::sync::{Semaphore, watch};
 use tokio::time::Instant;
 use tokio_util::sync::{CancellationToken, DropGuard};
 use tokio_util::task::TaskTracker;
@@ -50,7 +50,8 @@ impl Default for QuotaCacheConfig {
     }
 }
 
-/// True when a failure should be retried sooner than a good answer is refreshed.
+/// True when a failure should be retried sooner than a good answer is refreshed, and does not
+/// invalidate the last good answer.
 const fn is_transient(kind: QuotaFailureKind) -> bool {
     match kind {
         QuotaFailureKind::Timeout | QuotaFailureKind::Upstream | QuotaFailureKind::Unknown => true,
@@ -61,10 +62,28 @@ const fn is_transient(kind: QuotaFailureKind) -> bool {
     }
 }
 
+/// A probe's last good answer.
+#[derive(Clone, Debug)]
+pub struct LastGood {
+    pub snapshot: QuotaSnapshot,
+    pub fetched_at_unix_ms: u64,
+}
+
+/// A failed read.
+#[derive(Clone, Debug)]
+pub struct QuotaFailed {
+    pub failure: QuotaFailure,
+    /// After a passing failure (timeout, upstream error), the last good answer of the same
+    /// probe, so a hiccup does not blank what is known. Never another probe's answer, and
+    /// never after a lasting failure (signed out, not installed, unsupported, malformed).
+    pub last_good: Option<LastGood>,
+}
+
 /// One provider's quota answer.
 #[derive(Clone, Debug)]
 pub struct QuotaReading {
-    pub outcome: Result<QuotaSnapshot, QuotaFailure>,
+    pub outcome: Result<QuotaSnapshot, QuotaFailed>,
+    /// When `outcome` was read.
     pub fetched_at_unix_ms: u64,
     /// Served from the cache rather than read for this request.
     pub cached: bool,
@@ -73,26 +92,46 @@ pub struct QuotaReading {
 struct Entry {
     /// Hash of the source and probe that produced the answer; a changed profile misses.
     fingerprint: u64,
-    /// Id of the read that produced it.
-    read: u64,
     fetched_at: Instant,
     reading: QuotaReading,
 }
 
+impl Entry {
+    fn last_good(&self) -> Option<LastGood> {
+        match &self.reading.outcome {
+            Ok(snapshot) => Some(LastGood {
+                snapshot: snapshot.clone(),
+                fetched_at_unix_ms: self.reading.fetched_at_unix_ms,
+            }),
+            Err(failed) => failed.last_good.clone(),
+        }
+    }
+}
+
 /// A read in progress, shared by every caller that asks for the same fingerprint meanwhile.
 struct Inflight {
-    /// Increases with every read, so a superseding read always has a larger id.
     id: u64,
     fingerprint: u64,
     done: watch::Receiver<Option<QuotaReading>>,
-    /// Stops this read (its CLI dies with it) once a changed profile supersedes it.
-    cancel: CancellationToken,
 }
 
-#[derive(Default)]
 struct Slot {
     entry: Option<Entry>,
+    /// The newest read; an older one, for a profile since changed, still runs for its callers.
     inflight: Option<Inflight>,
+    /// One CLI per provider: a read holds it from before its CLI starts until after the CLI
+    /// was killed, so a read for a changed profile queues behind the running one.
+    permit: Arc<Semaphore>,
+}
+
+impl Default for Slot {
+    fn default() -> Self {
+        Self {
+            entry: None,
+            inflight: None,
+            permit: Arc::new(Semaphore::new(1)),
+        }
+    }
 }
 
 /// Per-provider slots. A plain mutex: it is never held across an `.await`.
@@ -106,9 +145,9 @@ fn lock(slots: &Slots) -> MutexGuard<'_, HashMap<String, Slot>> {
 ///
 /// Reads run on the cache's own tasks rather than the caller's, so a caller that goes away (a
 /// closed tab, a dropped request) neither kills the CLI halfway nor lets the next caller start a
-/// second one. A provider never runs two CLIs at once: a read for a changed profile stops the
-/// previous one and starts only after it is gone. Each read is bounded by its probe deadline,
-/// and dropping the cache stops them all.
+/// second one. Every read answers the callers that asked for its probe, and a provider never
+/// runs two CLIs at once: a read for a changed profile waits for the running one (bounded by its
+/// deadline). Dropping the cache stops every read.
 pub struct QuotaCache {
     config: QuotaCacheConfig,
     slots: Slots,
@@ -138,22 +177,18 @@ impl QuotaCache {
         }
     }
 
-    /// Drops entries of providers `keep` rejects (removed from `providers.json`) and stops their
-    /// running reads.
+    /// Drops entries of providers `keep` rejects (removed from `providers.json`). A provider
+    /// with a read still running or queued keeps its slot (and with it the permit) until the
+    /// read is over, so one removed and added back still never runs two CLIs.
     pub fn retain(&self, keep: impl Fn(&str) -> bool) {
-        lock(&self.slots).retain(|provider_id, slot| {
-            let kept = keep(provider_id);
-            if !kept && let Some(inflight) = &slot.inflight {
-                inflight.cancel.cancel();
-            }
-            kept
-        });
+        // Every read task holds a clone of its slot's permit until it ends.
+        lock(&self.slots)
+            .retain(|provider_id, slot| keep(provider_id) || Arc::strong_count(&slot.permit) > 1);
     }
 
     /// Reads `provider_id`'s quota through `source`, serving a fresh cached answer while the
     /// source and probe are unchanged. `force` skips the TTL (down to `min_refresh`); a caller
-    /// arriving while a read runs joins it instead of starting another, and a caller whose read
-    /// is superseded by a changed profile gets the replacement's answer.
+    /// arriving while a read of the same probe runs joins it instead of starting another.
     pub async fn read<S>(
         &self,
         provider_id: &str,
@@ -182,52 +217,32 @@ impl QuotaCache {
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<QuotaSnapshot, QuotaError>> + Send + 'static,
     {
-        let (mut id, mut done) = {
+        let mut done = {
             let mut slots = lock(&self.slots);
             let slot = slots.entry(provider_id.to_owned()).or_default();
             if let Some(reading) = self.fresh(slot, fingerprint, force) {
                 return reading;
             }
             match &slot.inflight {
-                Some(inflight) if inflight.fingerprint == fingerprint => {
-                    (inflight.id, inflight.done.clone())
-                }
+                Some(inflight) if inflight.fingerprint == fingerprint => inflight.done.clone(),
                 Some(_) | None => self.start(slot, provider_id, fingerprint, fetch()),
             }
         };
-        loop {
-            // Cancel-safe: a caller dropped here leaves the read running for the next one.
-            let finished = done
-                .wait_for(Option::is_some)
-                .await
-                .ok()
-                .and_then(|value| (*value).clone());
-            if let Some(reading) = finished {
-                return reading;
-            }
-            // The read ended without an answer. If a read for the provider's current profile
-            // superseded it, answer with that one, running or already done; ids only grow, so
-            // this loop ends.
-            let slots = lock(&self.slots);
-            let slot = slots.get(provider_id);
-            if let Some(next) = slot
-                .and_then(|slot| slot.inflight.as_ref())
-                .filter(|inflight| inflight.id > id)
-            {
-                (id, done) = (next.id, next.done.clone());
-            } else if let Some(entry) = slot
-                .and_then(|slot| slot.entry.as_ref())
-                .filter(|entry| entry.read > id)
-            {
-                return entry.reading.clone();
-            } else {
-                return QuotaReading {
-                    outcome: Err(QuotaError::Stopped.to_failure()),
-                    fetched_at_unix_ms: unix_now_ms(),
-                    cached: false,
-                };
-            }
-        }
+        // Cancel-safe: a caller dropped here leaves the read running for the next one.
+        let finished = done
+            .wait_for(Option::is_some)
+            .await
+            .ok()
+            .and_then(|value| (*value).clone());
+        // Only a dropped cache (gateway shutdown) ends a read without an answer.
+        finished.unwrap_or_else(|| QuotaReading {
+            outcome: Err(QuotaFailed {
+                failure: QuotaError::Stopped.to_failure(),
+                last_good: None,
+            }),
+            fetched_at_unix_ms: unix_now_ms(),
+            cached: false,
+        })
     }
 
     fn fresh(&self, slot: &Slot, fingerprint: u64, force: bool) -> Option<QuotaReading> {
@@ -239,7 +254,7 @@ impl QuotaCache {
             self.config.min_refresh
         } else {
             match &entry.reading.outcome {
-                Err(failure) if is_transient(failure.kind) => self.config.error_ttl,
+                Err(failed) if is_transient(failed.failure.kind) => self.config.error_ttl,
                 Ok(_) | Err(_) => self.config.ttl,
             }
         };
@@ -249,54 +264,48 @@ impl QuotaCache {
         })
     }
 
-    /// Starts a read on the cache's own task and marks it in flight on `slot`, stopping the read
-    /// it supersedes.
+    /// Starts a read on the cache's own task and marks it as the provider's newest.
     fn start<Fut>(
         &self,
         slot: &mut Slot,
         provider_id: &str,
         fingerprint: u64,
         fetch: Fut,
-    ) -> (u64, watch::Receiver<Option<QuotaReading>>)
+    ) -> watch::Receiver<Option<QuotaReading>>
     where
         Fut: Future<Output = Result<QuotaSnapshot, QuotaError>> + Send + 'static,
     {
         let id = self.next_read.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = watch::channel(None);
-        // Cancelled when superseded, removed, or when the cache is dropped.
-        let cancel = self.stop.child_token();
-        // A read for an older profile is useless now: stop it.
-        let superseded = slot.inflight.take().map(|old| {
-            old.cancel.cancel();
-            old.done
-        });
         slot.inflight = Some(Inflight {
             id,
             fingerprint,
             done: rx.clone(),
-            cancel: cancel.clone(),
         });
+        let permit = Arc::clone(&slot.permit);
         let finish = Finish {
             slots: Arc::clone(&self.slots),
             provider_id: provider_id.to_owned(),
             id,
             fingerprint,
         };
+        let stop = self.stop.clone();
         self.reads.spawn(async move {
-            let read = async move {
-                if let Some(mut old) = superseded {
-                    // The old task drops its sender only after its CLI was killed, so the
-                    // provider never runs two CLIs at once.
-                    while old.changed().await.is_ok() {}
-                }
-                fetch.await
+            // Released when this task ends, after `fetch` (and with it the CLI's process
+            // group) was dropped. The cache is gone (gateway shutdown) when `stop` fires:
+            // dropping `fetch` kills the CLI, and `finish` clears the slot.
+            let _permit = tokio::select! {
+                biased;
+                () = stop.cancelled() => return,
+                permit = permit.acquire_owned() => match permit {
+                    Ok(permit) => permit,
+                    Err(_closed) => return,
+                },
             };
             let outcome = tokio::select! {
                 biased;
-                // Superseded, removed, or the cache is gone (gateway shutdown): dropping `read`
-                // kills the CLI, and `finish` clears the slot.
-                () = cancel.cancelled() => return,
-                outcome = read => outcome,
+                () = stop.cancelled() => return,
+                outcome = fetch => outcome,
             };
             let outcome = outcome.map_err(|err| {
                 let failure = err.to_failure();
@@ -308,16 +317,10 @@ impl QuotaCache {
                 );
                 failure
             });
-            let reading = QuotaReading {
-                outcome,
-                fetched_at_unix_ms: unix_now_ms(),
-                cached: false,
-            };
             // Stored before callers wake, so one that refreshes right away finds it.
-            finish.store(&reading);
-            tx.send_replace(Some(reading));
+            tx.send_replace(Some(finish.store(outcome)));
         });
-        (id, rx)
+        rx
     }
 }
 
@@ -331,19 +334,38 @@ struct Finish {
 }
 
 impl Finish {
-    fn store(&self, reading: &QuotaReading) {
+    /// Builds the reading for this read's callers (a passing failure keeps the probe's last good
+    /// answer) and stores it unless a read for a changed profile has started since.
+    fn store(&self, outcome: Result<QuotaSnapshot, QuotaFailure>) -> QuotaReading {
         let mut slots = lock(&self.slots);
-        if let Some(slot) = slots.get_mut(&self.provider_id)
+        let slot = slots.get_mut(&self.provider_id);
+        let outcome = outcome.map_err(|failure| QuotaFailed {
+            last_good: is_transient(failure.kind)
+                .then(|| {
+                    slot.as_ref()
+                        .and_then(|slot| slot.entry.as_ref())
+                        .filter(|entry| entry.fingerprint == self.fingerprint)
+                        .and_then(Entry::last_good)
+                })
+                .flatten(),
+            failure,
+        });
+        let reading = QuotaReading {
+            outcome,
+            fetched_at_unix_ms: unix_now_ms(),
+            cached: false,
+        };
+        if let Some(slot) = slot
             && slot.inflight.as_ref().is_some_and(|f| f.id == self.id)
         {
             slot.inflight = None;
             slot.entry = Some(Entry {
                 fingerprint: self.fingerprint,
-                read: self.id,
                 fetched_at: Instant::now(),
                 reading: reading.clone(),
             });
         }
+        reading
     }
 }
 
@@ -572,63 +594,133 @@ mod tests {
         assert_eq!(lock(&cache.slots).len(), 1);
     }
 
-    /// A read that never answers and sets `dropped` once it is stopped.
-    fn hanging(
-        dropped: &Arc<AtomicBool>,
-    ) -> impl FnOnce() -> std::pin::Pin<
-        Box<dyn Future<Output = Result<QuotaSnapshot, QuotaError>> + Send>,
-    > + use<> {
-        let flag = DropFlag(Arc::clone(dropped));
+    /// Counts reads running at once and remembers the most ever seen.
+    #[derive(Default)]
+    struct Concurrency {
+        now: AtomicUsize,
+        max: AtomicUsize,
+    }
+
+    /// A running read; leaving (finished or dropped) counts it out.
+    struct Running(Arc<Concurrency>);
+
+    impl Running {
+        fn enter(seen: &Arc<Concurrency>) -> Self {
+            let now = seen.now.fetch_add(1, Ordering::SeqCst) + 1;
+            seen.max.fetch_max(now, Ordering::SeqCst);
+            Self(Arc::clone(seen))
+        }
+    }
+
+    impl Drop for Running {
+        fn drop(&mut self) {
+            self.0.now.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    type BoxedFetch =
+        std::pin::Pin<Box<dyn Future<Output = Result<QuotaSnapshot, QuotaError>> + Send>>;
+
+    /// A read that answers `snapshot(n)` after `delay`, counted in `seen` while it runs.
+    fn tracked(
+        seen: &Arc<Concurrency>,
+        n: usize,
+        delay: Duration,
+    ) -> impl FnOnce() -> BoxedFetch + use<> {
+        let seen = Arc::clone(seen);
         move || {
             Box::pin(async move {
-                let _flag = flag;
-                std::future::pending().await
+                let _running = Running::enter(&seen);
+                tokio::time::sleep(delay).await;
+                Ok(snapshot(n))
             })
         }
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_changed_profile_stops_the_old_read_before_starting_the_new_one() {
+    async fn changed_profiles_queue_behind_the_running_read_and_keep_their_own_answers() {
         let cache = Arc::new(QuotaCache::default());
-        let dropped = Arc::new(AtomicBool::new(false));
-        let first = {
-            let (cache, fetch) = (Arc::clone(&cache), hanging(&dropped));
-            tokio::spawn(async move { cache.read_with("agy", 1, false, fetch).await })
-        };
-        tokio::time::sleep(Duration::from_secs(1)).await;
-
-        let (old_gone, saw_old_gone) = (Arc::clone(&dropped), Arc::new(AtomicBool::new(false)));
-        let saw = Arc::clone(&saw_old_gone);
-        let second = cache
-            .read_with("agy", 2, false, move || async move {
-                saw.store(old_gone.load(Ordering::SeqCst), Ordering::SeqCst);
-                Ok(snapshot(2))
-            })
-            .await;
-        assert_eq!(plan(&second), Some("2"));
-        assert!(
-            saw_old_gone.load(Ordering::SeqCst),
-            "the replacement started while the superseded read still ran"
-        );
-        // The superseded read's caller gets the replacement's answer.
-        assert_eq!(plan(&first.await.unwrap()), Some("2"));
+        let seen = Arc::new(Concurrency::default());
+        let mut callers = Vec::new();
+        // Three versions of one provider's profile, each asked while the previous one runs.
+        for (n, fingerprint) in [(1, 10), (2, 20), (3, 30)] {
+            let (cache, fetch) = (
+                Arc::clone(&cache),
+                tracked(&seen, n, Duration::from_secs(5)),
+            );
+            callers.push(tokio::spawn(async move {
+                cache.read_with("codex", fingerprint, false, fetch).await
+            }));
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        for (n, caller) in callers.into_iter().enumerate() {
+            let expected = (n + 1).to_string();
+            assert_eq!(plan(&caller.await.unwrap()), Some(expected.as_str()));
+        }
+        assert_eq!(seen.max.load(Ordering::SeqCst), 1, "two CLIs ran at once");
     }
 
     #[tokio::test(start_paused = true)]
-    async fn removing_a_provider_stops_its_read() {
+    async fn a_provider_removed_and_added_back_still_runs_one_cli() {
         let cache = Arc::new(QuotaCache::default());
-        let dropped = Arc::new(AtomicBool::new(false));
-        let reader = {
-            let (cache, fetch) = (Arc::clone(&cache), hanging(&dropped));
+        let seen = Arc::new(Concurrency::default());
+        let first = {
+            let (cache, fetch) = (
+                Arc::clone(&cache),
+                tracked(&seen, 1, Duration::from_secs(5)),
+            );
             tokio::spawn(async move { cache.read_with("grok", 1, false, fetch).await })
         };
         tokio::time::sleep(Duration::from_secs(1)).await;
         cache.retain(|_| false);
-        let reading = reader.await.unwrap();
-        assert_eq!(
-            reading.outcome.map(|_| ()).map_err(|f| f.kind),
-            Err(QuotaFailureKind::Upstream)
-        );
-        assert!(dropped.load(Ordering::SeqCst));
+        let second = cache
+            .read_with("grok", 2, false, tracked(&seen, 2, Duration::ZERO))
+            .await;
+        assert_eq!(plan(&second), Some("2"));
+        assert_eq!(plan(&first.await.unwrap()), Some("1"));
+        assert_eq!(seen.max.load(Ordering::SeqCst), 1, "two CLIs ran at once");
+        // Once nothing runs, the removed provider's slot goes.
+        cache.retain(|_| false);
+        assert!(lock(&cache.slots).is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_passing_failure_keeps_the_last_good_answer_of_the_same_probe() {
+        let cache = QuotaCache::default();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let timeout = || async {
+            Err(QuotaError::Timeout {
+                after: Duration::from_secs(30),
+            })
+        };
+        let good = cache
+            .read_with("agy", 1, false, counting(&calls, Duration::ZERO))
+            .await;
+        tokio::time::advance(Duration::from_secs(61)).await;
+
+        let failed = cache.read_with("agy", 1, false, timeout).await;
+        let Err(failed) = failed.outcome else {
+            panic!("the read timed out");
+        };
+        let last_good = failed.last_good.expect("the good answer is kept");
+        assert_eq!(last_good.snapshot.plan.as_deref(), Some("1"));
+        assert_eq!(last_good.fetched_at_unix_ms, good.fetched_at_unix_ms);
+
+        // Another passing failure still carries it; a lasting one drops it.
+        tokio::time::advance(Duration::from_secs(16)).await;
+        let again = cache.read_with("agy", 1, false, timeout).await;
+        assert!(again.outcome.is_err_and(|f| f.last_good.is_some()));
+        tokio::time::advance(Duration::from_secs(16)).await;
+        let signed_out = cache
+            .read_with("agy", 1, false, || async { Err(QuotaError::SignedOut) })
+            .await;
+        assert!(signed_out.outcome.is_err_and(|f| f.last_good.is_none()));
+
+        // Another probe (a changed profile) never inherits it.
+        cache
+            .read_with("codex", 1, false, counting(&calls, Duration::ZERO))
+            .await;
+        let other = cache.read_with("codex", 2, false, timeout).await;
+        assert!(other.outcome.is_err_and(|f| f.last_good.is_none()));
     }
 }

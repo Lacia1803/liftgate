@@ -1,8 +1,9 @@
 //! `providers.json` + `credentials.json` registry, request routing and session pinning.
 
 use std::collections::{BTreeMap, HashMap};
+use std::hash::{BuildHasher, RandomState};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{LazyLock, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use liftgate_types::acp::AvailableModel;
 use liftgate_types::canonical::{
@@ -613,6 +614,7 @@ impl ProviderRegistry {
                     fast_model: p.fast_model.as_ref().map(|m| m.as_str().to_owned()),
                     title_model: p.title_model.as_ref().map(|m| m.as_str().to_owned()),
                     spill_enabled: caps.effective_spill_limit(eff_opt).is_some(),
+                    launch_revision: Some(launch_revision(p)),
                 }
             })
             .collect();
@@ -744,6 +746,22 @@ fn persist<T: Serialize>(write: Option<(PathBuf, T)>) -> Result<(), ProviderRegi
         write_json_private(&path, &value)?;
     }
     Ok(())
+}
+
+/// Key of [`launch_revision`], random per gateway process.
+static LAUNCH_REVISION_KEY: LazyLock<RandomState> = LazyLock::new(RandomState::new);
+
+/// Opaque revision of the settings that decide which account `profile` signs in to. A keyed
+/// hash, so dashboards can notice a change without learning the command line behind it.
+fn launch_revision(profile: &ProviderProfileConfig) -> String {
+    let revision = LAUNCH_REVISION_KEY.hash_one((
+        profile.driver,
+        &profile.command,
+        &profile.command_args,
+        profile.auth.summary_label(),
+        &profile.endpoint,
+    ));
+    format!("{revision:016x}")
 }
 
 /// Resolves the API key of `auth` at request time (`GEMINI_API_KEY` falls back to `GOOGLE_API_KEY`).

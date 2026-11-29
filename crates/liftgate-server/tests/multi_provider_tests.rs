@@ -3623,10 +3623,23 @@ impl AcpBackend for FakeAgyBackend {
 #[cfg(unix)]
 #[tokio::test]
 async fn quota_endpoint_reads_each_stateful_provider_through_its_cli() {
-    use std::os::unix::fs::PermissionsExt as _;
+    use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
 
-    let dir = std::env::temp_dir().join(format!("liftgate-quota-e2e-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    /// A private directory (unpredictable name, created exclusively, owner-only), removed on drop.
+    struct PrivateDir(std::path::PathBuf);
+    impl Drop for PrivateDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let private = PrivateDir(
+        std::env::temp_dir().join(format!("liftgate-quota-e2e-{}", uuid::Uuid::new_v4())),
+    );
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&private.0)
+        .unwrap();
+    let dir = private.0.clone();
     // Exits non-zero unless invoked exactly as `agy -p /usage --output-format json`.
     let fake_agy = dir.join("fake-agy");
     std::fs::write(
@@ -3684,7 +3697,13 @@ echo '{"status":"SUCCESS","command":{"data":{"groups":[{"name":"Gemini Models","
         let router = router.clone();
         async move {
             let resp = router
-                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .oneshot(
+                    Request::builder()
+                        .uri(uri)
+                        .header("host", "127.0.0.1:8787")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
                 .await
                 .unwrap();
             let status = resp.status();
@@ -3776,6 +3795,8 @@ echo '{"status":"SUCCESS","command":{"data":{"groups":[{"name":"Gemini Models","
                 ("host", "rebind.example:8787"),
                 ("sec-fetch-site", "same-origin"),
             ][..],
+            // The same over plain HTTP, where browsers send no fetch metadata at all.
+            &[("host", "rebind.example:8787")][..],
         ] {
             assert_eq!(
                 browser(uri, headers).await,

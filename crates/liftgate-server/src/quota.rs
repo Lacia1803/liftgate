@@ -6,7 +6,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use liftgate_provider_quota::{
-    ProbeLogin, QuotaDriver, QuotaLimits, QuotaProbe, QuotaReading, QuotaSource,
+    LastGood, ProbeLogin, QuotaDriver, QuotaFailed, QuotaLimits, QuotaProbe, QuotaReading,
+    QuotaSource,
 };
 use liftgate_provider_registry::which_in_path;
 use liftgate_types::{
@@ -82,9 +83,21 @@ pub async fn read_quota_report(
 }
 
 fn provider_quota(profile: &ProviderProfileConfig, reading: QuotaReading) -> ProviderQuota {
-    let (snapshot, error) = match reading.outcome {
-        Ok(snapshot) => (Some(snapshot), None),
-        Err(failure) => (None, Some(failure)),
+    let (snapshot, error, fetched_at_unix_ms) = match reading.outcome {
+        Ok(snapshot) => (Some(snapshot), None, reading.fetched_at_unix_ms),
+        // A passing failure keeps the probe's last good answer, dated when it was read.
+        Err(QuotaFailed {
+            failure,
+            last_good:
+                Some(LastGood {
+                    snapshot,
+                    fetched_at_unix_ms,
+                }),
+        }) => (Some(snapshot), Some(failure), fetched_at_unix_ms),
+        Err(QuotaFailed {
+            failure,
+            last_good: None,
+        }) => (None, Some(failure), reading.fetched_at_unix_ms),
     };
     ProviderQuota {
         provider_id: profile.id.as_str().to_owned(),
@@ -94,7 +107,7 @@ fn provider_quota(profile: &ProviderProfileConfig, reading: QuotaReading) -> Pro
             profile.display_name.clone()
         },
         driver: profile.driver,
-        fetched_at_unix_ms: reading.fetched_at_unix_ms,
+        fetched_at_unix_ms,
         cached: reading.cached,
         snapshot,
         error,

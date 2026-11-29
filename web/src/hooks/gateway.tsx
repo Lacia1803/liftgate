@@ -74,11 +74,21 @@ function initialConnection(): ConnectionConfig {
   return bootstrapped;
 }
 
+/** What the dashboard shows of the providers; a heartbeat that changes it is never skipped. */
+function providersKey(snapshot: GatewayTelemetrySnapshot): string {
+  return (snapshot.providers ?? [])
+    .map((p) =>
+      [p.id, p.enabled, p.active, p.status, p.driver, p.auth_source, p.endpoint, p.launch_revision].join("|"),
+    )
+    .join("\n");
+}
+
 /** Skip re-renders for heartbeat snapshots that carry nothing new. */
 function isSameSnapshot(prev: GatewayTelemetrySnapshot, next: GatewayTelemetrySnapshot): boolean {
   return (
     next.active_tasks.length === 0 &&
     prev.active_tasks.length === 0 &&
+    providersKey(next) === providersKey(prev) &&
     next.metrics.total_requests === prev.metrics.total_requests &&
     next.metrics.completed_requests === prev.metrics.completed_requests &&
     next.metrics.failed_requests === prev.metrics.failed_requests &&

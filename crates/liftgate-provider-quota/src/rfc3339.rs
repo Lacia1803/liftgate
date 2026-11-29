@@ -22,7 +22,7 @@ pub(crate) fn parse_unix_ms(raw: &str) -> Option<u64> {
     let (year, month, day) = (num(0, 4)?, num(5, 7)?, num(8, 10)?);
     let (hour, minute, second) = (num(11, 13)?, num(14, 16)?, num(17, 19)?);
     if !(1..=12).contains(&month)
-        || !(1..=31).contains(&day)
+        || !(1..=days_in_month(year, month)).contains(&day)
         || hour > 23
         || minute > 59
         || second > 60
@@ -55,7 +55,9 @@ pub(crate) fn parse_unix_ms(raw: &str) -> Option<u64> {
                 _ => return None,
             };
             let (h, m) = hm.split_once(':')?;
-            if h.len() != 2 || m.len() != 2 {
+            let two_digits =
+                |part: &str| part.len() == 2 && part.bytes().all(|b| b.is_ascii_digit());
+            if !two_digits(h) || !two_digits(m) {
                 return None;
             }
             let (h, m): (i64, i64) = (h.parse().ok()?, m.parse().ok()?);
@@ -69,6 +71,16 @@ pub(crate) fn parse_unix_ms(raw: &str) -> Option<u64> {
     let secs = days_from_civil(year, month, day) * 86_400 + hour * 3600 + minute * 60 + second
         - offset_secs;
     u64::try_from(secs.checked_mul(1000)?.checked_add(millis)?).ok()
+}
+
+/// Length of `month` (`1..=12`) in the proleptic Gregorian calendar.
+const fn days_in_month(year: i64, month: i64) -> i64 {
+    match month {
+        2 if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    }
 }
 
 /// Days since 1970-01-01 of a proleptic Gregorian date (Howard Hinnant's algorithm).
@@ -113,6 +125,15 @@ mod tests {
             "2026-12-03T12:31:37",
             "1969-12-31T23:59:59Z",
             "2026-12-03T12:31:37.Z",
+            // Days the month does not have are never rolled into the next one.
+            "2026-02-29T00:00:00Z",
+            "2026-02-31T00:00:00Z",
+            "2026-04-31T00:00:00Z",
+            "1900-02-29T00:00:00Z",
+            // Offsets are two unsigned decimal digits each.
+            "2026-12-03T12:31:37++1:00",
+            "2026-12-03T12:31:37+-1:00",
+            "2026-12-03T12:31:37+01:+0",
         ] {
             assert_eq!(parse_unix_ms(bad), None, "{bad}");
         }

@@ -5,6 +5,7 @@ use liftgate_types::quota::{
     MeterStatus, QuotaGroup, QuotaMeter, QuotaSnapshot, RemainingFraction,
 };
 use serde::Deserialize;
+use serde_json::Value;
 
 use crate::{
     error::{JsonFault, QuotaError},
@@ -14,18 +15,13 @@ use crate::{
 /// Arguments that run the `/usage` slash command headlessly.
 pub const AGY_USAGE_ARGS: [&str; 4] = ["-p", "/usage", "--output-format", "json"];
 
+/// The verdict and the raw payload: the payload is decoded only once the verdict is a success.
 #[derive(Deserialize)]
 struct UsageEnvelope {
     #[serde(default)]
-    status: Option<String>,
+    status: Option<Value>,
     #[serde(default)]
-    command: Option<UsageCommand>,
-}
-
-#[derive(Deserialize)]
-struct UsageCommand {
-    #[serde(default)]
-    data: Option<UsageData>,
+    command: Option<Value>,
 }
 
 #[derive(Deserialize)]
@@ -86,15 +82,22 @@ pub fn parse_agy_usage(stdout: &str) -> Result<QuotaSnapshot, QuotaError> {
                 continue;
             }
         };
-        if let Some(status) = envelope
-            .status
-            .as_deref()
-            .filter(|s| !s.trim().eq_ignore_ascii_case("success"))
-        {
-            return Err(QuotaError::reported("`agy /usage`", status));
+        match &envelope.status {
+            Some(Value::String(status)) if !status.trim().eq_ignore_ascii_case("success") => {
+                return Err(QuotaError::reported("`agy /usage`", status));
+            }
+            Some(Value::String(_)) | None => {}
+            // A verdict that is not even a string is no success either.
+            Some(_) => return Err(QuotaError::reported("`agy /usage`", "")),
         }
-        if let Some(data) = envelope.command.and_then(|c| c.data) {
-            return Ok(snapshot_from(data));
+        let data = envelope
+            .command
+            .and_then(|mut command| command.get_mut("data").map(Value::take))
+            .filter(|data| !data.is_null());
+        if let Some(data) = data {
+            return serde_json::from_value::<UsageData>(data)
+                .map(snapshot_from)
+                .map_err(|err| QuotaError::malformed("`agy /usage` quota data", &err));
         }
     }
     Err(QuotaError::Malformed {
@@ -232,6 +235,14 @@ mod tests {
         assert_eq!(err.kind(), QuotaFailureKind::Upstream);
         let err = parse_agy_usage(r#"{"status":"UNAUTHENTICATED"}"#).unwrap_err();
         assert_eq!(err.kind(), QuotaFailureKind::SignedOut);
+        // The verdict is read before the payload, whatever shape the payload has.
+        let err =
+            parse_agy_usage(r#"{"status":"UNAUTHENTICATED","command":{"data":{"groups":"?"}}}"#)
+                .unwrap_err();
+        assert_eq!(err.kind(), QuotaFailureKind::SignedOut);
+        let err = parse_agy_usage(r#"{"status":"SUCCESS","command":{"data":{"groups":"?"}}}"#)
+            .unwrap_err();
+        assert_eq!(err.kind(), QuotaFailureKind::Malformed);
         let err = parse_agy_usage(r#"{"status":"SUCCESS","response":"ok"}"#).unwrap_err();
         assert_eq!(err.kind(), QuotaFailureKind::Malformed);
         assert_eq!(
