@@ -1,0 +1,402 @@
+//! The [`QuotaSource`] contract, its zero-sized implementations, and [`QuotaDriver`], the
+//! closed set of sources a provider driver maps to.
+
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use liftgate_provider_stateful::adapters::StatefulDialect;
+use liftgate_types::{
+    acp::ACP_PROTOCOL_VERSION, provider::ProviderDriverKind, quota::QuotaSnapshot,
+};
+use serde_json::{Value, json};
+use tokio::time::{Instant, timeout_at};
+
+use crate::{
+    agy::{AGY_USAGE_ARGS, parse_agy_usage},
+    codex::{parse_codex_account, parse_codex_rate_limits},
+    error::QuotaError,
+    grok::parse_grok_billing,
+    transport::{RpcSession, run_one_shot},
+};
+
+/// Bounds for one quota read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct QuotaLimits {
+    /// Deadline for the whole read (spawn, handshake, answer), computed once.
+    pub timeout: Duration,
+    /// Cap on captured stdout and on one JSON-RPC line.
+    pub max_output_bytes: usize,
+}
+
+impl Default for QuotaLimits {
+    fn default() -> Self {
+        Self {
+            timeout: Duration::from_secs(30),
+            max_output_bytes: 1024 * 1024,
+        }
+    }
+}
+
+/// How to launch a provider's CLI for a quota read. Equal probes give equal answers, so the
+/// cache keys on it.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct QuotaProbe {
+    pub program: PathBuf,
+    pub args: Vec<String>,
+    /// Working directory: the gateway's isolated empty session directory.
+    pub cwd: PathBuf,
+    pub env: Vec<(String, String)>,
+    /// Variables removed from the inherited environment before `env` is applied.
+    pub env_remove: Vec<String>,
+    /// The provider authenticates with an API key instead of the CLI's plan login.
+    pub api_key_login: bool,
+    pub limits: QuotaLimits,
+}
+
+/// Reads the remaining plan allowance of one provider account through its official CLI.
+///
+/// The built-in sources are zero-sized and [`QuotaDriver`] dispatches to them with a
+/// `match`, so a read costs exactly the CLI round trip.
+pub trait QuotaSource {
+    /// Arguments that start the CLI in the mode this source talks to.
+    fn default_args(&self, program: &Path) -> Vec<String>;
+
+    /// Whether a provider profile's own `command_args` start that same mode.
+    fn accepts_profile_args(&self) -> bool;
+
+    /// Reads the quota; `deadline` bounds every step of the read.
+    fn read(
+        &self,
+        probe: &QuotaProbe,
+        deadline: Instant,
+    ) -> impl Future<Output = Result<QuotaSnapshot, QuotaError>> + Send;
+}
+
+/// Reads `source` within `probe.limits.timeout` and normalizes the answer (shorter windows
+/// first). Every spawned CLI is killed with its process group when the read finishes, fails,
+/// times out or is dropped.
+pub async fn read_quota<S: QuotaSource + Sync>(
+    source: &S,
+    probe: &QuotaProbe,
+) -> Result<QuotaSnapshot, QuotaError> {
+    let deadline = Instant::now() + probe.limits.timeout;
+    let mut snapshot = timeout_at(deadline, source.read(probe, deadline))
+        .await
+        .unwrap_or(Err(QuotaError::Timeout {
+            after: probe.limits.timeout,
+        }))?;
+    for group in &mut snapshot.groups {
+        group
+            .meters
+            .sort_by_key(|m| m.window_mins.map_or(u64::MAX, u64::from));
+    }
+    Ok(snapshot)
+}
+
+/// `agy -p /usage --output-format json`: a slash command the CLI answers locally, without a
+/// model turn.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct AgyUsage;
+
+/// `codex app-server` `account/read` + `account/rateLimits/read`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct CodexRateLimits;
+
+/// `grok agent stdio` ACP extension `_x.ai/billing`, the request Grok's own `/usage` makes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct GrokBilling;
+
+impl QuotaSource for AgyUsage {
+    fn default_args(&self, _program: &Path) -> Vec<String> {
+        AGY_USAGE_ARGS.map(str::to_owned).to_vec()
+    }
+
+    /// Profile args configure `agy acp`, not the `/usage` command.
+    fn accepts_profile_args(&self) -> bool {
+        false
+    }
+
+    async fn read(
+        &self,
+        probe: &QuotaProbe,
+        deadline: Instant,
+    ) -> Result<QuotaSnapshot, QuotaError> {
+        let out = run_one_shot(probe, deadline).await?;
+        let parsed = parse_agy_usage(&String::from_utf8_lossy(&out.stdout));
+        if out.success {
+            return parsed;
+        }
+        match parsed {
+            // A failing CLI that still printed its JSON verdict explains itself best.
+            Ok(_) | Err(QuotaError::Upstream { .. }) => parsed,
+            Err(_) => Err(out.into_exit_error(probe)),
+        }
+    }
+}
+
+impl QuotaSource for CodexRateLimits {
+    fn default_args(&self, _program: &Path) -> Vec<String> {
+        vec!["app-server".to_owned()]
+    }
+
+    fn accepts_profile_args(&self) -> bool {
+        true
+    }
+
+    async fn read(
+        &self,
+        probe: &QuotaProbe,
+        deadline: Instant,
+    ) -> Result<QuotaSnapshot, QuotaError> {
+        reject_api_key_login(probe)?;
+        let rpc = RpcSession::spawn(probe, deadline)?;
+        let _: Value = rpc
+            .request(
+                "initialize",
+                json!({"clientInfo": {"name": "liftgate", "title": "Liftgate", "version": env!("CARGO_PKG_VERSION")}}),
+            )
+            .await?;
+        rpc.notify("initialized", json!({})).await?;
+        let plan = parse_codex_account(rpc.request("account/read", json!({})).await?)?;
+        let limits = rpc
+            .request(
+                "account/rateLimits/read",
+                json!({"excludeResetCreditDetails": true}),
+            )
+            .await?;
+        parse_codex_rate_limits(limits, plan)
+    }
+}
+
+impl QuotaSource for GrokBilling {
+    fn default_args(&self, program: &Path) -> Vec<String> {
+        StatefulDialect::GrokAcp.default_args_for_program(program, false)
+    }
+
+    fn accepts_profile_args(&self) -> bool {
+        true
+    }
+
+    async fn read(
+        &self,
+        probe: &QuotaProbe,
+        deadline: Instant,
+    ) -> Result<QuotaSnapshot, QuotaError> {
+        reject_api_key_login(probe)?;
+        let rpc = RpcSession::spawn(probe, deadline)?;
+        let _: Value = rpc
+            .request(
+                "initialize",
+                json!({
+                    "protocolVersion": ACP_PROTOCOL_VERSION,
+                    "clientCapabilities": {"fs": {"readTextFile": false, "writeTextFile": false}, "terminal": false},
+                    "clientInfo": {"name": "liftgate", "version": env!("CARGO_PKG_VERSION")},
+                    "_meta": {"startupHints": {"nonInteractive": true}},
+                }),
+            )
+            .await?;
+        parse_grok_billing(rpc.request("_x.ai/billing", json!({})).await?)
+    }
+}
+
+fn reject_api_key_login(probe: &QuotaProbe) -> Result<(), QuotaError> {
+    if probe.api_key_login {
+        Err(QuotaError::Unsupported {
+            reason: "API-key logins have no plan quota",
+        })
+    } else {
+        Ok(())
+    }
+}
+
+/// The quota source of each stateful provider driver.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum QuotaDriver {
+    Agy(AgyUsage),
+    Codex(CodexRateLimits),
+    Grok(GrokBilling),
+}
+
+impl QuotaDriver {
+    /// `None` for metered HTTP APIs, which have no plan allowance to read.
+    #[must_use]
+    pub const fn for_driver(kind: ProviderDriverKind) -> Option<Self> {
+        match kind {
+            ProviderDriverKind::AgyAcp => Some(Self::Agy(AgyUsage)),
+            ProviderDriverKind::CodexAppServer => Some(Self::Codex(CodexRateLimits)),
+            ProviderDriverKind::GrokAcp => Some(Self::Grok(GrokBilling)),
+            ProviderDriverKind::OpenAiResponses
+            | ProviderDriverKind::AnthropicMessages
+            | ProviderDriverKind::GoogleGemini => None,
+        }
+    }
+}
+
+impl QuotaSource for QuotaDriver {
+    fn default_args(&self, program: &Path) -> Vec<String> {
+        match self {
+            Self::Agy(s) => s.default_args(program),
+            Self::Codex(s) => s.default_args(program),
+            Self::Grok(s) => s.default_args(program),
+        }
+    }
+
+    fn accepts_profile_args(&self) -> bool {
+        match self {
+            Self::Agy(s) => s.accepts_profile_args(),
+            Self::Codex(s) => s.accepts_profile_args(),
+            Self::Grok(s) => s.accepts_profile_args(),
+        }
+    }
+
+    async fn read(
+        &self,
+        probe: &QuotaProbe,
+        deadline: Instant,
+    ) -> Result<QuotaSnapshot, QuotaError> {
+        match self {
+            Self::Agy(s) => s.read(probe, deadline).await,
+            Self::Codex(s) => s.read(probe, deadline).await,
+            Self::Grok(s) => s.read(probe, deadline).await,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use liftgate_types::quota::QuotaFailureKind;
+
+    use super::*;
+
+    const ALL: [QuotaDriver; 3] = [
+        QuotaDriver::Agy(AgyUsage),
+        QuotaDriver::Codex(CodexRateLimits),
+        QuotaDriver::Grok(GrokBilling),
+    ];
+
+    fn probe(program: &str, args: &[&str]) -> QuotaProbe {
+        QuotaProbe {
+            program: PathBuf::from(program),
+            args: args.iter().map(|a| (*a).to_owned()).collect(),
+            cwd: std::env::temp_dir(),
+            env: Vec::new(),
+            env_remove: Vec::new(),
+            api_key_login: false,
+            limits: QuotaLimits::default(),
+        }
+    }
+
+    #[test]
+    fn dispatch_adds_no_state() {
+        assert_eq!(
+            size_of::<AgyUsage>() + size_of::<CodexRateLimits>() + size_of::<GrokBilling>(),
+            0
+        );
+        assert_eq!(size_of::<QuotaDriver>(), 1);
+    }
+
+    #[test]
+    fn only_stateful_drivers_have_a_quota_source() {
+        for kind in ProviderDriverKind::ALL {
+            let stateful = matches!(
+                kind,
+                ProviderDriverKind::AgyAcp
+                    | ProviderDriverKind::CodexAppServer
+                    | ProviderDriverKind::GrokAcp
+            );
+            assert_eq!(
+                QuotaDriver::for_driver(kind).is_some(),
+                stateful,
+                "{kind:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn missing_cli_is_not_installed() {
+        for driver in ALL {
+            let err = read_quota(&driver, &probe("/definitely/not/a/liftgate-cli", &[]))
+                .await
+                .unwrap_err();
+            assert_eq!(err.kind(), QuotaFailureKind::NotInstalled, "{driver:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn api_key_logins_are_unsupported_without_spawning() {
+        let mut p = probe("/definitely/not/a/liftgate-cli", &[]);
+        p.api_key_login = true;
+        for driver in [
+            QuotaDriver::Codex(CodexRateLimits),
+            QuotaDriver::Grok(GrokBilling),
+        ] {
+            let err = read_quota(&driver, &p).await.unwrap_err();
+            assert_eq!(err.kind(), QuotaFailureKind::Unsupported);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn one_shot_output_is_bounded_parsed_and_sorted() {
+        let mut p = probe("/bin/sh", &["-c", "head -c 4096 /dev/zero"]);
+        p.limits.max_output_bytes = 1024;
+        let err = read_quota(&AgyUsage, &p).await.unwrap_err();
+        assert!(
+            matches!(err, QuotaError::OutputTooLarge { limit: 1024 }),
+            "{err:?}"
+        );
+
+        let ok = probe(
+            "/bin/sh",
+            &[
+                "-c",
+                r#"echo '{"status":"SUCCESS","command":{"data":{"groups":[{"name":"G","buckets":[{"id":"w","window":"weekly","remaining_fraction":1},{"id":"h","window":"5h","remaining_fraction":1}]}]}}}'"#,
+            ],
+        );
+        let snap = read_quota(&AgyUsage, &ok).await.unwrap();
+        let ids: Vec<&str> = snap.groups[0]
+            .meters
+            .iter()
+            .map(|m| m.id.as_str())
+            .collect();
+        assert_eq!(ids, ["h", "w"], "shorter windows first");
+
+        let failed = probe("/bin/sh", &["-c", "echo boom >&2; exit 3"]);
+        let failure = read_quota(&AgyUsage, &failed)
+            .await
+            .unwrap_err()
+            .to_failure();
+        assert_eq!(failure.message, "exit status 3: boom");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_hung_cli_times_out_and_is_killed() {
+        let mut p = probe("/bin/sh", &["-c", "sleep 600"]);
+        p.limits.timeout = Duration::from_millis(300);
+        for driver in [QuotaDriver::Agy(AgyUsage), QuotaDriver::Grok(GrokBilling)] {
+            let err = read_quota(&driver, &p).await.unwrap_err();
+            assert_eq!(err.kind(), QuotaFailureKind::Timeout, "{driver:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rpc_sources_speak_their_protocol_and_skip_notifications() {
+        // A scripted `codex app-server` that interleaves notifications with its answers.
+        let codex = r#"read -r a; echo '{"method":"remoteControl/status/changed","params":{}}'; echo '{"id":1,"result":{}}'; read -r b; read -r c; echo '{"method":"account/updated","params":{}}'; echo '{"id":2,"result":{"account":{"type":"chatgpt","planType":"plus"},"requiresOpenaiAuth":true}}'; read -r d; echo '{"id":3,"result":{"rateLimits":{"primary":{"usedPercent":40,"windowDurationMins":300}}}}'; sleep 5"#;
+        let snap = read_quota(&CodexRateLimits, &probe("/bin/sh", &["-c", codex]))
+            .await
+            .unwrap();
+        assert_eq!(snap.plan.as_deref(), Some("plus"));
+        assert!((snap.groups[0].meters[0].remaining.unwrap().get() - 0.6).abs() < 1e-9);
+
+        let grok = r#"read -r a; echo '{"jsonrpc":"2.0","id":1,"result":{}}'; read -r b; echo '{"jsonrpc":"2.0","id":2,"error":{"code":-32601,"message":"Method not found"}}'; sleep 5"#;
+        let failure = read_quota(&GrokBilling, &probe("/bin/sh", &["-c", grok]))
+            .await
+            .unwrap_err();
+        assert_eq!(failure.kind(), QuotaFailureKind::Upstream);
+        assert_eq!(failure.to_failure().message, "Method not found");
+    }
+}

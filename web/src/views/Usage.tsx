@@ -15,6 +15,7 @@ import {
   X,
 } from "lucide-react";
 import { type DayBar, DayBars, SegmentedBar } from "@/components/charts";
+import { QuotaPanel } from "@/components/QuotaPanel";
 import { Modal } from "@/components/ui/dialog";
 import {
   Button,
@@ -841,6 +842,8 @@ export function UsageView({ arg, navigate }: ViewProps): React.JSX.Element {
           {banner.text}
         </Note>
       )}
+
+      <QuotaPanel />
 
       <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
         <Segmented<PeriodId | "day">

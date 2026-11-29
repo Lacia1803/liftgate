@@ -360,6 +360,7 @@ pub fn build_router<B: AcpBackend>(state: AppState<B>) -> Router {
             post(handle_set_context_capture::<B>),
         )
         .route("/api/telemetry/usage", get(handle_get_usage::<B>))
+        .route("/api/telemetry/quota", get(handle_get_quota::<B>))
         .route(
             "/api/telemetry/usage/series",
             get(handle_get_usage_series::<B>),
@@ -5097,6 +5098,41 @@ async fn handle_set_cache_config<B: AcpBackend>(
         parsed.capture_request_details,
     );
     Json(summary).into_response()
+}
+
+/// `GET /api/telemetry/quota[?provider=<id>][&refresh=1]`: plan quota of every enabled
+/// stateful provider, read through its official CLI. Per-provider failures are reported inside
+/// the body, so the endpoint answers `200` whenever the request itself is valid.
+async fn handle_get_quota<B: AcpBackend>(
+    State(state): State<AppState<B>>,
+    headers: HeaderMap,
+    uri: Uri,
+) -> Response {
+    if let Err(err) = check_auth_with_query(&headers, &uri, state.config.api_key.as_deref()) {
+        return err.into_openai_response();
+    }
+    let only = match query_param(&uri, "provider") {
+        None => None,
+        Some(raw) => match liftgate_types::provider::ProviderId::try_new(raw) {
+            Ok(id) => Some(id),
+            Err(_) => return invalid_provider_id_response(),
+        },
+    };
+    let force =
+        query_param(&uri, "refresh").is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let ctx = crate::quota::QuotaContext {
+        agy_binary: state.backend.agy_binary(),
+        cwd: state
+            .config
+            .isolated_session_cwd
+            .clone()
+            .unwrap_or_else(std::env::temp_dir),
+        limits: liftgate_provider_quota::QuotaLimits::default(),
+    };
+    let report =
+        crate::quota::read_quota_report(state.telemetry.provider_registry(), ctx, only, force)
+            .await;
+    Json(report).into_response()
 }
 
 fn telemetry_error(status: StatusCode, kind: &'static str, message: String) -> Response {

@@ -1,0 +1,23 @@
+[package]
+name = "liftgate-provider-quota"
+description = "Plan-quota readers for stateful providers (agy /usage, codex app-server account/rateLimits/read, grok _x.ai/billing) with a single-flight TTL cache"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = []
+
+[dependencies]
+liftgate-provider-stateful = { workspace = true }
+liftgate-types = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["io-util", "macros", "process", "rt", "sync", "time"] }
+tracing = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }

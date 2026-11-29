@@ -99,6 +99,7 @@ pub use liftgate_provider_registry::{
 pub struct ProviderRuntimeRegistry {
     core: ProviderRegistry,
     stateful_pool: StatefulSessionPool,
+    quota_cache: liftgate_provider_quota::QuotaCache,
 }
 
 impl std::fmt::Debug for ProviderRuntimeRegistry {
@@ -215,7 +216,14 @@ impl ProviderRuntimeRegistry {
         Self {
             core,
             stateful_pool: StatefulSessionPool::default(),
+            quota_cache: liftgate_provider_quota::QuotaCache::default(),
         }
+    }
+
+    /// Short-lived per-provider plan-quota answers (`GET /api/telemetry/quota`).
+    #[must_use]
+    pub const fn quota_cache(&self) -> &liftgate_provider_quota::QuotaCache {
+        &self.quota_cache
     }
 
     #[must_use]

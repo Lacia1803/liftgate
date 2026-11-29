@@ -2596,6 +2596,12 @@
   .lg-skeleton > span:first-child {
     height: 132px;
   }
+
+  .lg-shimmer {
+    border-radius: 3px;
+    background: linear-gradient(90deg, var(--lg-sunken) 0%, var(--lg-hover) 50%, var(--lg-sunken) 100%) 0 0 / 200% 100%;
+    animation: lg-shimmer 1.2s linear infinite;
+  }
 }
 
 @layer components {

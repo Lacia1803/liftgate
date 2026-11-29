@@ -52,6 +52,11 @@ const MAX_STDERR_LINES: usize = 100;
 pub trait AcpBackend: Send + Sync + 'static {
     fn available_models(&self) -> Vec<AvailableModel>;
 
+    /// The `agy` executable this backend runs, reused for `agy /usage` quota reads.
+    fn agy_binary(&self) -> Option<PathBuf> {
+        None
+    }
+
     /// Returns cached models or triggers a one-shot warm-up probe when empty (e.g. right after sign-in).
     fn refresh_models_if_empty(&self) -> impl Future<Output = Vec<AvailableModel>> + Send {
         let current = self.available_models();
@@ -154,6 +159,10 @@ impl<T: AcpBackend> AcpBackend for Option<T> {
     fn available_models(&self) -> Vec<AvailableModel> {
         self.as_ref()
             .map_or_else(Vec::new, AcpBackend::available_models)
+    }
+
+    fn agy_binary(&self) -> Option<PathBuf> {
+        self.as_ref().and_then(AcpBackend::agy_binary)
     }
 
     fn refresh_models_if_empty(&self) -> impl Future<Output = Vec<AvailableModel>> + Send {
@@ -1066,6 +1075,10 @@ const fn should_respawn_on_session_new_error(err: &AcpError) -> bool {
 impl AcpBackend for Arc<LiveAcpClient> {
     fn available_models(&self) -> Vec<AvailableModel> {
         self.models_rx.borrow().to_vec()
+    }
+
+    fn agy_binary(&self) -> Option<PathBuf> {
+        Some(self.cfg.binary_path.clone())
     }
 
     async fn refresh_models_if_empty(&self) -> Vec<AvailableModel> {

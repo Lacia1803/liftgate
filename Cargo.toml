@@ -7,6 +7,7 @@ members = [
     "crates/liftgate-provider-stateful",
     "crates/liftgate-provider-http",
     "crates/liftgate-provider-registry",
+    "crates/liftgate-provider-quota",
     "crates/liftgate-harness",
     "crates/liftgate-auto-update",
     "crates/liftgate-auto-update-tui",
@@ -16,7 +17,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.3.2"
+version = "0.3.3"
 edition = "2024"
 rust-version = "1.100.0"
 license = "MIT OR Apache-2.0"
@@ -29,6 +30,7 @@ liftgate-tool-virtualizer = { path = "crates/liftgate-tool-virtualizer", default
 liftgate-provider-stateful = { path = "crates/liftgate-provider-stateful", default-features = false }
 liftgate-provider-http = { path = "crates/liftgate-provider-http", default-features = false }
 liftgate-provider-registry = { path = "crates/liftgate-provider-registry", default-features = false }
+liftgate-provider-quota = { path = "crates/liftgate-provider-quota", default-features = false }
 liftgate-harness = { path = "crates/liftgate-harness", default-features = false }
 liftgate-auto-update = { path = "crates/liftgate-auto-update", default-features = false }
 liftgate-auto-update-tui = { path = "crates/liftgate-auto-update-tui", default-features = false }

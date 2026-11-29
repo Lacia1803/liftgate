@@ -756,7 +756,7 @@ checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
 
 [[package]]
 name = "liftgate"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "clap",
  "clap_complete",
@@ -778,7 +778,7 @@ dependencies = [
 
 [[package]]
 name = "liftgate-auto-update"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "liftgate-harness",
  "liftgate-types",
@@ -792,7 +792,7 @@ dependencies = [
 
 [[package]]
 name = "liftgate-auto-update-tui"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "crossterm",
  "liftgate-auto-update",
@@ -803,11 +803,11 @@ dependencies = [
 
 [[package]]
 name = "liftgate-codemode-js"
-version = "0.3.2"
+version = "0.3.3"
 
 [[package]]
 name = "liftgate-core"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "clap",
  "clap_complete",
@@ -832,7 +832,7 @@ dependencies = [
 
 [[package]]
 name = "liftgate-harness"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "dunce",
  "liftgate-types",
@@ -844,7 +844,7 @@ dependencies = [
 
 [[package]]
 name = "liftgate-provider-http"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "bytes",
  "liftgate-provider-stateful",
@@ -858,8 +858,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "liftgate-provider-quota"
+version = "0.3.3"
+dependencies = [
+ "liftgate-provider-stateful",
+ "liftgate-types",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "liftgate-provider-registry"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "liftgate-types",
  "serde",
@@ -870,7 +883,7 @@ dependencies = [
 
 [[package]]
 name = "liftgate-provider-stateful"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "bytes",
  "libc",
@@ -886,7 +899,7 @@ dependencies = [
 
 [[package]]
 name = "liftgate-server"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "axum",
  "bytes",
@@ -894,6 +907,7 @@ dependencies = [
  "http-body-util",
  "libc",
  "liftgate-provider-http",
+ "liftgate-provider-quota",
  "liftgate-provider-registry",
  "liftgate-provider-stateful",
  "liftgate-tool-virtualizer",
@@ -912,7 +926,7 @@ dependencies = [
 
 [[package]]
 name = "liftgate-tool-virtualizer"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "liftgate-types",
  "serde",
@@ -921,7 +935,7 @@ dependencies = [
 
 [[package]]
 name = "liftgate-types"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "liftgate-codemode-js",
  "serde",

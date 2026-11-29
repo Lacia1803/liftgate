@@ -4,6 +4,15 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.3.3] - 2026-11-30
+
+### Added
+- **Plan quota for every subscription provider** (#36): the **Usage** view opens with a 套餐额度 card showing what is left of each plan window (5-hour, weekly, billing period), when it resets, and the plan's credits and reset credits, for `agy`, `codex app-server` and `grok`. Each meter is one line (window, bar, share left, reset countdown) in columns aligned across providers; used-up meters turn red with their reset time, paused ones dim, and providers without a plan quota here (CLI not installed, API-key login) are left out. Each provider is read on its own request, so a slow CLI never holds back a fast one, and the card reads again after each finished turn and right after a window resets.
+- **`GET /api/telemetry/quota[?provider=<id>][&refresh=1]`** reads quota only through each CLI's own official interface and login: `agy -p /usage --output-format json` (answered locally, no model turn), `codex app-server` `account/read` + `account/rateLimits/read`, and `grok agent stdio` `_x.ai/billing`. Probes use the provider's spawn settings in the isolated session directory, are bounded (30 s deadline, 1 MiB output, process group killed on drop), and are single-flight cached (60 s, transient failures 15 s, forced refreshes at most once per 5 s per provider). Failures carry a stable `kind` (`not_installed`, `signed_out`, `unsupported`, `timeout`, `upstream`, `malformed`).
+- New `liftgate-provider-quota` crate: zero-sized `QuotaSource` drivers dispatched by a one-byte `QuotaDriver` enum, pure parsers for each CLI's answer, and the cache. Quota wire types live in `liftgate_types::quota`.
+
+Thanks to @Lacia1803 for the idea and the first implementation, reading Antigravity's `/usage` through its official CLI (#35).
+
 ## [0.3.2] - 2026-11-30
 
 ### Fixed

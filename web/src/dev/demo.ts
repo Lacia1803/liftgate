@@ -37,6 +37,7 @@ import type {
   PricingResponse,
   ProviderModelEntry,
   ProviderTelemetrySummary,
+  QuotaReport,
   SessionSummary,
   SessionToolCatalog,
   TaskProtocol,
@@ -1335,6 +1336,97 @@ function buildUsageHistory(): DemoUsageEvent[] {
   return events;
 }
 
+const HOUR = 3_600_000;
+
+/** Plan quota as the three stateful providers report it (shapes from real CLI answers). */
+function demoQuota(now: number, refresh: boolean): QuotaReport {
+  const fetched = refresh ? now : now - 25_000;
+  return {
+    providers: [
+      {
+        provider_id: "agy",
+        display_name: "Google Antigravity (agy acp)",
+        driver: "agy_acp",
+        fetched_at_unix_ms: fetched,
+        cached: !refresh,
+        snapshot: {
+          note: "Within each group, models share a weekly limit and a 5-hour limit.",
+          groups: [
+            {
+              id: "Gemini Models",
+              label: "Gemini Models",
+              models: "Gemini 4 Neon, Gemini 4 Carbon, Gemini 4 Argon, Gemini 4 Hydrogen, Gemini 3.8 Flash",
+              meters: [
+                { id: "gemini-5h", window_mins: 300, remaining: 0.74, resets_at_unix_ms: now + 3.4 * HOUR, status: "active" },
+                { id: "gemini-weekly", window_mins: 10_080, remaining: 0.16, resets_at_unix_ms: now + 89 * HOUR, status: "active" },
+              ],
+            },
+            {
+              id: "Claude and GPT models",
+              label: "Claude and GPT models",
+              models: "Claude Opus 5.5, Claude Sonnet 5.5, GPT-OSS 120B",
+              meters: [
+                {
+                  id: "3p-5h",
+                  window_mins: 300,
+                  status: "paused",
+                  note: "You have hit your weekly limit, the 5-hour limit does not currently apply.",
+                },
+                {
+                  id: "3p-weekly",
+                  window_mins: 10_080,
+                  remaining: 0,
+                  resets_at_unix_ms: now + 91 * HOUR,
+                  status: "exhausted",
+                  note: "You have hit your weekly limit, it refreshes in 3 days, 19 hours.",
+                },
+              ],
+            },
+          ],
+        },
+      },
+      {
+        provider_id: "codex-app-server",
+        display_name: "OpenAI Codex App-Server (stdio)",
+        driver: "codex_app_server",
+        fetched_at_unix_ms: fetched,
+        cached: !refresh,
+        snapshot: {
+          plan: "pro",
+          groups: [
+            {
+              id: "codex",
+              label: "Codex",
+              meters: [
+                { id: "primary", window_mins: 300, remaining: 0.58, resets_at_unix_ms: now + 1.2 * HOUR, status: "active" },
+                { id: "secondary", window_mins: 10_080, remaining: 0.81, resets_at_unix_ms: now + 130 * HOUR, status: "active" },
+              ],
+            },
+          ],
+          credits: { balance: "44,242", unlimited: false, reset_credits: 2 },
+        },
+      },
+      {
+        provider_id: "grok-acp",
+        display_name: "Grok ACP (stdio)",
+        driver: "grok_acp",
+        fetched_at_unix_ms: fetched,
+        cached: !refresh,
+        snapshot: {
+          plan: "SuperGrok Heavy",
+          groups: [
+            {
+              id: "grok-build",
+              label: "Grok Build",
+              meters: [{ id: "period", window_mins: 10_080, remaining: 1, resets_at_unix_ms: now + 150 * HOUR, status: "active" }],
+            },
+          ],
+        },
+      },
+    ],
+  };
+}
+
 export function createDemoClient(): GatewayClient {
   let tasks = buildTasks();
   const usageHistory = buildUsageHistory();
@@ -1891,6 +1983,24 @@ export function createDemoClient(): GatewayClient {
       spill_enabled: false,
     },
     {
+      id: "grok-acp",
+      display_name: "Grok ACP (stdio)",
+      driver: "grok_acp",
+      family: "stateful_session",
+      wire_protocol: "acp_session",
+      tool_wire_mode: "acp_loopback_mcp",
+      enabled: true,
+      active: false,
+      status: "ready",
+      auth_configured: true,
+      auth_source: "cli/none",
+      endpoint: null,
+      default_model: "grok-4.7",
+      fast_model: "grok-4.7-build-fast",
+      title_model: "grok-4.7-build-fast",
+      spill_enabled: false,
+    },
+    {
       id: "my-vllm",
       display_name: "Local vLLM (OpenAI-compatible)",
       driver: "openai_responses",
@@ -2174,7 +2284,7 @@ export function createDemoClient(): GatewayClient {
     },
     providerTemplates() {
       return wait({
-        templates: DEMO_PROVIDERS.slice(0, 5).map((p) => ({
+        templates: DEMO_PROVIDERS.slice(0, 6).map((p) => ({
           driver: p.driver,
           display_name: p.display_name,
           family: p.family,
@@ -2320,6 +2430,14 @@ export function createDemoClient(): GatewayClient {
 
     usage(range?: UsageRange): Promise<UsageResponse> {
       return wait(usageReport(range));
+    },
+
+    quota(options: { provider?: string; refresh?: boolean } = {}): Promise<QuotaReport> {
+      const all = demoQuota(Date.now(), options.refresh ?? false).providers;
+      const providers = options.provider ? all.filter((p) => p.provider_id === options.provider) : all;
+      // Real reads take 1–6 s; agy is the slowest.
+      const latency = options.provider === "agy" ? 1400 : options.provider === "grok-acp" ? 900 : 400;
+      return wait({ providers }, latency);
     },
 
     usageSeries(bounds: readonly number[]): Promise<UsageSeriesResponse> {

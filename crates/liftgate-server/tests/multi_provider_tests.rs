@@ -3569,3 +3569,172 @@ async fn model_listings_report_public_windows_and_500k_harness_windows_with_over
     assert_eq!(carbon["auto_compact_token_limit"], 425_000);
     assert_eq!(entry("gemini-4-argon")["context_window"], 700_000);
 }
+
+/// Plain `AcpBackend` that reports a scripted stand-in as the gateway's resolved `agy` binary.
+#[cfg(unix)]
+struct FakeAgyBackend(std::path::PathBuf);
+
+#[cfg(unix)]
+impl AcpBackend for FakeAgyBackend {
+    fn available_models(&self) -> Vec<AvailableModel> {
+        Vec::new()
+    }
+
+    fn agy_binary(&self) -> Option<std::path::PathBuf> {
+        Some(self.0.clone())
+    }
+
+    async fn create_session(&self, system_append: &str) -> Result<SessionNewResult, AcpError> {
+        DummyAcpBackend.create_session(system_append).await
+    }
+
+    async fn set_session_model(&self, s: &SessionId, m: &ModelId) -> Result<(), AcpError> {
+        DummyAcpBackend.set_session_model(s, m).await
+    }
+
+    async fn set_session_mode(&self, s: &SessionId, m: &AcpModeId) -> Result<(), AcpError> {
+        DummyAcpBackend.set_session_mode(s, m).await
+    }
+
+    async fn start_prompt(
+        &self,
+        s: &SessionId,
+        prompt: &[AcpPromptBlock],
+        tx: mpsc::Sender<SessionUpdatePayload>,
+    ) -> Result<PromptTurnResult, AcpError> {
+        DummyAcpBackend.start_prompt(s, prompt, tx).await
+    }
+
+    fn abort_session_nonblocking(&self, s: &SessionId) {
+        DummyAcpBackend.abort_session_nonblocking(s);
+    }
+
+    async fn close_session(&self, s: &SessionId) -> Result<(), AcpError> {
+        DummyAcpBackend.close_session(s).await
+    }
+}
+
+/// `GET /api/telemetry/quota` reads every enabled stateful provider through its CLI (scripted
+/// `/bin/sh` stand-ins here), keeps `providers.json` order, reports per-provider failures in
+/// the body, skips HTTP providers, filters by `?provider=` and serves repeats from the cache.
+#[cfg(unix)]
+#[tokio::test]
+async fn quota_endpoint_reads_each_stateful_provider_through_its_cli() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = std::env::temp_dir().join(format!("liftgate-quota-e2e-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    // Exits non-zero unless invoked exactly as `agy -p /usage --output-format json`.
+    let fake_agy = dir.join("fake-agy");
+    std::fs::write(
+        &fake_agy,
+        r#"#!/bin/sh
+[ "$*" = "-p /usage --output-format json" ] || { echo "unexpected args: $*" >&2; exit 2; }
+echo '{"status":"SUCCESS","command":{"data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-5h","window":"5h","remaining_fraction":0.5}]}]}}}'
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_agy, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let codex_script = r#"read -r a; echo '{"id":1,"result":{}}'; read -r b; read -r c; echo '{"id":2,"result":{"account":null,"requiresOpenaiAuth":true}}'; sleep 5"#;
+    let grok_script = r#"read -r a; echo '{"jsonrpc":"2.0","id":1,"result":{}}'; read -r b; echo '{"jsonrpc":"2.0","id":2,"result":{"config":{"creditUsagePercent":25,"currentPeriod":{"type":"USAGE_PERIOD_TYPE_WEEKLY"}},"subscription_tier":"SuperGrok"}}'; sleep 5"#;
+    let mut reg_cfg = ProviderRegistryConfig::default();
+    for (id, driver, script) in [
+        (
+            "codex-app-server",
+            ProviderDriverKind::CodexAppServer,
+            codex_script,
+        ),
+        ("grok-acp", ProviderDriverKind::GrokAcp, grok_script),
+    ] {
+        let mut profile = ProviderProfileConfig::builtin(ProviderId::try_new(id).unwrap(), driver);
+        profile.command = Some(std::path::PathBuf::from("/bin/sh"));
+        profile.command_args = vec!["-c".to_owned(), script.to_owned()];
+        reg_cfg.upsert(profile);
+    }
+
+    let telemetry = Arc::new(TelemetryHub::new());
+    telemetry.set_provider_registry(Arc::new(ProviderRuntimeRegistry::in_memory(reg_cfg, None)));
+    let limits = GatewayLimits::default();
+    let router = build_router(AppState {
+        backend: Arc::new(FakeAgyBackend(fake_agy)),
+        pool: Arc::new(SessionPool::new(limits)),
+        telemetry,
+        config: GatewayRuntimeConfig {
+            title_model_file: None,
+            spill_dir: None,
+            settings_path: None,
+            default_model: ModelId::fallback_primary(),
+            acp_mode: AcpModeId::try_new("agent").unwrap(),
+            api_key: None,
+            limits,
+            vision_offload: Arc::new(AtomicBool::new(false)),
+            mcp_tool_bridge: Arc::new(AtomicBool::new(true)),
+            mcp_server: None,
+            isolated_session_cwd: Some(dir.clone()),
+        },
+        ui_dist_dir: None,
+        embedded_ui: &[],
+        admin_shutdown: None,
+    });
+    let get = |uri: &'static str| {
+        let router = router.clone();
+        async move {
+            let resp = router
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            let status = resp.status();
+            let body = to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+            (status, serde_json::from_slice::<Value>(&body).unwrap())
+        }
+    };
+
+    let (status, report) = get("/api/telemetry/quota").await;
+    assert_eq!(status, StatusCode::OK, "{report}");
+    let providers = report["providers"].as_array().unwrap();
+    let ids: Vec<&str> = providers
+        .iter()
+        .map(|p| p["provider_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        ids,
+        ["agy", "codex-app-server", "grok-acp"],
+        "HTTP providers are skipped"
+    );
+
+    let agy = &providers[0];
+    assert_eq!(
+        agy["snapshot"]["groups"][0]["meters"][0]["window_mins"], 300,
+        "{agy}"
+    );
+    assert_eq!(agy["snapshot"]["groups"][0]["meters"][0]["remaining"], 0.5);
+
+    let codex = &providers[1];
+    assert!(codex.get("snapshot").is_none());
+    assert_eq!(codex["error"]["kind"], "signed_out");
+
+    let grok = &providers[2];
+    assert_eq!(grok["snapshot"]["plan"], "SuperGrok");
+    assert_eq!(
+        grok["snapshot"]["groups"][0]["meters"][0]["remaining"],
+        0.75
+    );
+    assert_eq!(
+        grok["snapshot"]["groups"][0]["meters"][0]["window_mins"],
+        10080
+    );
+    assert_eq!(grok["cached"], false);
+
+    let (_, again) = get("/api/telemetry/quota?provider=grok-acp").await;
+    let only = again["providers"].as_array().unwrap();
+    assert_eq!(only.len(), 1);
+    assert_eq!(only[0]["cached"], true);
+
+    // A forced refresh right after a read is throttled to the cached answer.
+    let (_, forced) = get("/api/telemetry/quota?provider=grok-acp&refresh=1").await;
+    assert_eq!(forced["providers"][0]["cached"], true);
+
+    let (status, _) = get("/api/telemetry/quota?provider=bad%20id").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}

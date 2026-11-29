@@ -1,0 +1,413 @@
+import * as React from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { RotateCw } from "lucide-react";
+import { Button, Card, Meter, Pill, ProviderBadge } from "@/components/ui";
+import { useGateway } from "@/hooks/gateway";
+import { errorMessage, isUnsupported } from "@/lib/api";
+import { formatDateTime } from "@/lib/format";
+import { useI18n } from "@/lib/i18n";
+import { isStatefulProvider } from "@/lib/provider";
+import { cn } from "@/lib/utils";
+import type { ProviderQuota, QuotaFailureKind, QuotaMeter } from "@/types/telemetry";
+
+type QuotaText = ReturnType<typeof useI18n>["m"]["usage"]["quota"];
+type MeterTone = "ok" | "warn" | "err";
+
+const MINUTE = 60_000;
+const DAY = 1440 * MINUTE;
+/** Below this share a meter turns amber. */
+const LOW_SHARE = 0.2;
+/** Failures that only mean "no plan quota on this machine": not worth a row. */
+const SILENT_FAILURES: ReadonlySet<QuotaFailureKind> = new Set(["not_installed", "unsupported"]);
+
+/*
+ * Layout follows the card's width (a size container), not the window's. From 520px every meter
+ * is one line of aligned columns, window · bar · share · reset, so the eye can run down any
+ * column; from 720px the provider name and plan move into a column of their own. Below 520px
+ * each meter puts window, reset and share above its bar. Widths are in px because the
+ * dashboard's root font size is 13px.
+ */
+const PROVIDER_ROW = "grid gap-x-6 gap-y-1 py-4 first:pt-0 last:pb-0 @min-[720px]:grid-cols-[168px_minmax(0,1fr)]";
+const PROVIDER_HEAD = "flex min-w-0 flex-wrap items-center gap-x-2.5 @min-[720px]:block";
+/** Height of one line on a wide card: badge, group caption and one-line meter alike. */
+const LINE_H = "min-h-[28px] @min-[520px]:min-h-[30px]";
+const LINE =
+  "grid grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-x-3 gap-y-1.5 @min-[520px]:min-h-[30px] @min-[520px]:grid-cols-[80px_minmax(0,1fr)_72px_128px] @min-[520px]:gap-x-4";
+/** Vertical rhythm between stacked meters; one-line meters are spaced by their own height. */
+const STACK = "flex min-w-0 flex-col gap-2.5 @min-[520px]:gap-0";
+const AT_LABEL = "col-[1] row-[1]";
+const AT_BAR = "col-[1/-1] row-[2] @min-[520px]:col-[2] @min-[520px]:row-[1]";
+const AT_VALUE = "col-[3] row-[1] text-right";
+const AT_RESET = "col-[2] row-[1] @min-[520px]:col-[4]";
+
+/** One provider: its last answer (kept on screen while it is read again), or why the request failed. */
+interface Row {
+  quota: ProviderQuota | null;
+  /** The gateway has no quota source for this provider. */
+  absent: boolean;
+  loading: boolean;
+  requestError: string | null;
+}
+
+/** Last answer per gateway and provider, so coming back to the view paints at once. */
+const remembered = new Map<string, ProviderQuota>();
+
+/**
+ * Reads each provider on its own request, so a fast CLI is not held back by a slow one.
+ * Re-reads after every finished turn (the gateway's short cache absorbs bursts) and on demand.
+ */
+function useProviderQuotas(ids: readonly string[], revision: number) {
+  const { client, baseUrl } = useGateway();
+  const scope = `${baseUrl}|${client.demo}`;
+  const [rows, setRows] = useState<Record<string, Row>>({});
+  const [unsupported, setUnsupported] = useState(false);
+  const [forcing, setForcing] = useState(0);
+  const scopeRef = useRef(scope);
+  const inflight = useRef(new Map<string, number>());
+
+  useEffect(() => {
+    scopeRef.current = scope;
+    inflight.current = new Map();
+    setRows({});
+    setUnsupported(false);
+    setForcing(0);
+  }, [scope]);
+
+  const read = useCallback(
+    (targets: readonly string[], force: boolean) => {
+      const at = scopeRef.current;
+      const pending = inflight.current;
+      for (const id of targets) {
+        if (!force && (pending.get(id) ?? 0) > 0) continue;
+        pending.set(id, (pending.get(id) ?? 0) + 1);
+        if (force) setForcing((n) => n + 1);
+        setRows((prev) => ({
+          ...prev,
+          [id]: {
+            quota: prev[id]?.quota ?? remembered.get(`${at}|${id}`) ?? null,
+            absent: false,
+            requestError: null,
+            loading: true,
+          },
+        }));
+        client
+          .quota({ provider: id, refresh: force })
+          .then(
+            (report) => {
+              if (scopeRef.current !== at) return;
+              const quota = report.providers.find((p) => p.provider_id === id) ?? null;
+              if (quota) remembered.set(`${at}|${id}`, quota);
+              setRows((prev) => ({ ...prev, [id]: { quota, absent: quota === null, loading: false, requestError: null } }));
+            },
+            (err: unknown) => {
+              if (scopeRef.current !== at) return;
+              if (isUnsupported(err)) setUnsupported(true);
+              setRows((prev) => ({
+                ...prev,
+                [id]: { quota: prev[id]?.quota ?? null, absent: false, loading: false, requestError: errorMessage(err) },
+              }));
+            },
+          )
+          .finally(() => {
+            if (scopeRef.current !== at) return;
+            pending.set(id, Math.max(0, (pending.get(id) ?? 1) - 1));
+            if (force) setForcing((n) => Math.max(0, n - 1));
+          });
+      }
+    },
+    [client],
+  );
+
+  const idsKey = ids.join("\n");
+  useEffect(() => {
+    if (idsKey) read(idsKey.split("\n"), false);
+  }, [idsKey, revision, scope, read]);
+  const refresh = useCallback(() => {
+    if (idsKey) read(idsKey.split("\n"), true);
+  }, [idsKey, read]);
+
+  return { rows, unsupported, forcing: forcing > 0, refresh };
+}
+
+/** Re-renders every minute so countdowns and the "updated" age stay current. */
+function useMinuteClock(): number {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    const timer = window.setInterval(() => setNow(Date.now()), MINUTE);
+    return () => window.clearInterval(timer);
+  }, []);
+  return now;
+}
+
+function windowLabel(meter: QuotaMeter, t: QuotaText): string {
+  const mins = meter.window_mins ?? 0;
+  if (mins === 300) return t.window.h5;
+  if (mins === 1440) return t.window.daily;
+  if (mins === 10_080) return t.window.weekly;
+  if (mins >= 40_320 && mins <= 44_640) return t.window.monthly;
+  if (mins > 0 && mins % 1440 === 0) return t.window.days(mins / 1440);
+  if (mins > 0 && mins % 60 === 0) return t.window.hours(mins / 60);
+  return meter.label?.trim() || t.window.period;
+}
+
+/** The two largest units: "3d 4h", "2h 5m", "12m". */
+function formatSpan(ms: number, t: QuotaText): string {
+  const total = Math.max(1, Math.round(ms / MINUTE));
+  const d = Math.floor(total / 1440);
+  const h = Math.floor((total % 1440) / 60);
+  const m = total % 60;
+  if (d > 0) return h > 0 ? `${t.span.d(d)} ${t.span.h(h)}` : t.span.d(d);
+  if (h > 0) return m > 0 ? `${t.span.h(h)} ${t.span.m(m)}` : t.span.h(h);
+  return t.span.m(m);
+}
+
+/** Rounded down, so "1%" never hides a meter that is about to run out. */
+function formatShare(share: number): string {
+  const pct = share * 100;
+  if (pct >= 10) return `${Math.floor(pct)}%`;
+  if (pct >= 0.1) return `${(Math.floor(pct * 10) / 10).toFixed(1)}%`;
+  return "<0.1%";
+}
+
+function formatBalance(raw: string): string {
+  const n = Number(raw);
+  if (raw.trim() === "" || !Number.isFinite(n)) return raw;
+  return n.toLocaleString(undefined, { maximumFractionDigits: Math.abs(n) >= 100 ? 0 : 2 });
+}
+
+function meterTone(meter: QuotaMeter): MeterTone {
+  if (meter.status === "exhausted" || meter.remaining === 0) return "err";
+  if (meter.remaining != null && meter.remaining < LOW_SHARE) return "warn";
+  return "ok";
+}
+
+function MeterLine({ meter, now, t }: { meter: QuotaMeter; now: number; t: QuotaText }): React.JSX.Element {
+  const label = windowLabel(meter, t);
+  const paused = meter.status === "paused";
+  const tone = paused ? "ok" : meterTone(meter);
+  const exhausted = tone === "err";
+  const unknown = !paused && !exhausted && meter.remaining == null;
+  const numeric = !paused && !exhausted && !unknown;
+  const value = paused
+    ? t.paused
+    : exhausted
+      ? t.exhausted
+      : unknown
+        ? "—"
+        : t.left(formatShare(meter.remaining ?? 0));
+  const resetsAt = meter.resets_at_unix_ms ?? 0;
+  const reset =
+    paused || resetsAt <= now
+      ? ""
+      : resetsAt - now < 7 * DAY
+        ? t.resetsIn(formatSpan(resetsAt - now, t))
+        : t.resetsAt(formatDateTime(resetsAt));
+
+  return (
+    <div className={LINE} title={meter.note ?? undefined}>
+      <span className={cn(AT_LABEL, "truncate text-[12px] text-fg-2")}>{label}</span>
+      <div className={cn(AT_BAR, paused && "opacity-40")}>
+        {unknown ? (
+          // Nothing reported: an empty dashed track, never a bar that reads as full.
+          <div className="h-[6px] rounded-[3px] border border-dashed border-line-strong" aria-hidden="true" />
+        ) : (
+          <Meter
+            ratio={paused ? 0 : (meter.remaining ?? 0)}
+            tone={tone === "ok" ? undefined : tone}
+            label={`${label}: ${value}`}
+          />
+        )}
+      </div>
+      <span
+        className={cn(
+          AT_VALUE,
+          "whitespace-nowrap text-[12px] font-medium",
+          numeric && "lg-num",
+          exhausted ? "text-err" : tone === "warn" ? "text-warn" : paused || unknown ? "text-fg-4" : "text-fg",
+        )}
+        title={unknown ? t.noPercent : undefined}
+      >
+        {value}
+      </span>
+      <span className={cn(AT_RESET, "truncate text-[11.5px]", exhausted ? "text-fg-3" : "text-fg-4")}>{reset}</span>
+    </div>
+  );
+}
+
+function SkeletonLines({ label }: { label: string }): React.JSX.Element {
+  return (
+    <div className={STACK} role="status" aria-label={label}>
+      {[0, 1].map((i) => (
+        <div key={i} className={LINE} aria-hidden="true">
+          <span className={cn(AT_LABEL, "lg-shimmer h-2.5 w-10")} />
+          <span className={cn(AT_BAR, "lg-shimmer h-[6px]")} />
+          <span className={cn(AT_VALUE, "lg-shimmer ml-auto h-2.5 w-9")} />
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function capitalize(text: string): string {
+  return text.charAt(0).toUpperCase() + text.slice(1);
+}
+
+function ProviderRow({ id, row, now, t }: { id: string; row: Row | undefined; now: number; t: QuotaText }): React.JSX.Element {
+  const quota = row?.quota ?? null;
+  const snap = quota?.snapshot;
+  const credits = snap?.credits;
+  const facts = [
+    snap?.plan ? capitalize(snap.plan) : null,
+    credits?.unlimited ? t.unlimited : credits?.balance ? t.credits(formatBalance(credits.balance)) : null,
+    credits?.reset_credits ? t.resetCredits(credits.reset_credits) : null,
+  ].filter((fact): fact is string => !!fact);
+  const groups = snap?.groups.filter((g) => g.meters.length > 0) ?? [];
+  const failure =
+    quota?.error ?? (row?.requestError && !quota ? { kind: "request", message: row.requestError } : null);
+
+  let body: React.ReactNode;
+  if (failure) {
+    body = (
+      <div className={cn(LINE_H, "flex min-w-0 items-center gap-2 text-[12px]")}>
+        <Pill tone="warn">
+          {failure.kind === "request"
+            ? t.requestFailed
+            : (t.failure[failure.kind as keyof QuotaText["failure"]] ?? t.failure.unknown)}
+        </Pill>
+        <span className="truncate text-fg-3" title={failure.message}>
+          {failure.message}
+        </span>
+      </div>
+    );
+  } else if (!snap) {
+    body = <SkeletonLines label={t.reading} />;
+  } else if (groups.length === 0) {
+    body = <div className={cn(LINE_H, "flex items-center text-[12px] text-fg-4")}>{t.empty}</div>;
+  } else {
+    body = groups.map((group, index) => (
+      <div key={group.id} className={cn(STACK, index > 0 && "mt-2 @min-[520px]:mt-1")}>
+        {groups.length > 1 && (
+          <div className={cn(LINE_H, "flex min-w-0 items-center")} title={group.models ?? undefined}>
+            <span className="truncate text-[11.5px] font-medium text-fg-3">{group.label}</span>
+          </div>
+        )}
+        {group.meters.map((meter) => (
+          <MeterLine key={meter.id} meter={meter} now={now} t={t} />
+        ))}
+      </div>
+    ));
+  }
+
+  return (
+    <div className={PROVIDER_ROW}>
+      <div className={PROVIDER_HEAD} title={snap?.note ?? undefined}>
+        <div className={cn(LINE_H, "flex min-w-0 items-center overflow-hidden")}>
+          <ProviderBadge id={id} />
+        </div>
+        {facts.length > 0 && (
+          <div className="text-[11.5px] leading-4 text-fg-3">
+            {facts.map((fact, i) => (
+              // Each fact wraps as a whole ("2 次重置券" never splits).
+              <React.Fragment key={fact}>
+                {i > 0 && " · "}
+                <span className="whitespace-nowrap">{fact}</span>
+              </React.Fragment>
+            ))}
+          </div>
+        )}
+      </div>
+      <div className="min-w-0">{body}</div>
+    </div>
+  );
+}
+
+/**
+ * Remaining plan allowance of every enabled subscription provider (`agy`, `codex app-server`,
+ * `grok`), read through each provider's own CLI. Hidden on gateways without the endpoint and
+ * when no provider has a plan quota here.
+ */
+export function QuotaPanel(): React.JSX.Element | null {
+  const { snapshot } = useGateway();
+  const { m } = useI18n();
+  const t = m.usage.quota;
+  const now = useMinuteClock();
+  const ids = useMemo(
+    () => (snapshot?.providers ?? []).filter((p) => p.enabled && isStatefulProvider(p)).map((p) => p.id),
+    [snapshot?.providers],
+  );
+  const { rows, unsupported, forcing, refresh } = useProviderQuotas(ids, snapshot?.usage?.revision ?? -1);
+
+  const visible = ids.filter((id) => {
+    const row = rows[id];
+    if (row?.absent) return false;
+    const kind = row?.quota?.error?.kind;
+    return !(kind && SILENT_FAILURES.has(kind));
+  });
+
+  // Read again just after the next window resets, so a used-up meter refills on screen.
+  let nextReset = Number.POSITIVE_INFINITY;
+  let fetchedAt = Number.POSITIVE_INFINITY;
+  for (const id of visible) {
+    const quota = rows[id]?.quota;
+    if (!quota?.snapshot) continue;
+    fetchedAt = Math.min(fetchedAt, quota.fetched_at_unix_ms);
+    for (const group of quota.snapshot.groups) {
+      for (const meter of group.meters) {
+        const at = meter.resets_at_unix_ms ?? 0;
+        if (at > now && at < nextReset) nextReset = at;
+      }
+    }
+  }
+  useEffect(() => {
+    if (!Number.isFinite(nextReset)) return;
+    const timer = window.setTimeout(refresh, Math.min(Math.max(0, nextReset - Date.now()) + 5_000, DAY));
+    return () => window.clearTimeout(timer);
+  }, [nextReset, refresh]);
+
+  if (unsupported || visible.length === 0) return null;
+
+  const age = Number.isFinite(fetchedAt) ? Math.max(0, now - fetchedAt) : null;
+  const updated =
+    age === null
+      ? null
+      : t.updated(
+          age < MINUTE
+            ? t.justNow
+            : age < 60 * MINUTE
+              ? t.agoMinutes(Math.floor(age / MINUTE))
+              : t.agoHours(Math.floor(age / (60 * MINUTE))),
+        );
+
+  return (
+    <Card
+      title={t.title}
+      bodyClassName="@container"
+      actions={
+        <>
+          {updated && (
+            <span className="text-[11.5px] text-fg-4" title={t.source}>
+              {updated}
+            </span>
+          )}
+          <Button
+            size="sm"
+            variant="ghost"
+            icon
+            aria-label={t.refresh}
+            title={t.refresh}
+            disabled={forcing}
+            onClick={refresh}
+          >
+            <RotateCw className={cn("h-3.5 w-3.5", forcing && "lg-spin")} />
+          </Button>
+        </>
+      }
+    >
+      <div className={cn("divide-y divide-line transition-opacity", forcing && "opacity-60")}>
+        {visible.map((id) => (
+          <ProviderRow key={id} id={id} row={rows[id]} now={now} t={t} />
+        ))}
+      </div>
+    </Card>
+  );
+}

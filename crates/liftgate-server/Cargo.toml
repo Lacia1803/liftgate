@@ -12,6 +12,7 @@ test-support = ["liftgate-types/test-support", "liftgate-tool-virtualizer/test-s
 
 [dependencies]
 liftgate-provider-http = { workspace = true }
+liftgate-provider-quota = { workspace = true }
 liftgate-provider-registry = { workspace = true }
 liftgate-provider-stateful = { workspace = true }
 liftgate-tool-virtualizer = { workspace = true }

@@ -131,6 +131,13 @@ printf %s "$OPENAI_API_KEY" | lg provider login openai
 连接远程网关（`lg remote …`）时，CLI 通过网关 API 读取；`use` 与 `opt` 直接作用于远程网关，
 Provider 配置与密钥则需要在网关所在主机上修改。
 
+**套餐额度。** 对订阅制 Provider（`agy`、`codex-app-server`、`grok-acp`），仪表盘的「用量与费用」页
+会显示每个窗口（5 小时、每周、计费周期）还剩多少额度、何时重置，以及积分余额。网关只通过各 CLI
+自己的官方接口和登录状态读取：`agy -p /usage --output-format json`（由 CLI 本地回答，不发起模型
+调用）、`codex app-server` 的 `account/rateLimits/read`，以及 `grok agent stdio` 的
+`_x.ai/billing`。结果缓存一分钟；API Key 登录没有套餐额度，不会显示。也可以直接调用
+`GET /api/telemetry/quota`（见 [API 参考](api.md)）。
+
 ## 优化模式
 
 Liftgate 在转发前会改写 Harness 的流量。优化策略包含五个开关：

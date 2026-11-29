@@ -149,6 +149,16 @@ running, every change is hot-reloaded. Against a remote gateway (`lg remote
 …`) the CLI reads through the gateway's API; `use` and `opt` apply remotely,
 while profiles and keys must be edited on the gateway host.
 
+**Plan quota.** For subscription providers (`agy`, `codex-app-server`,
+`grok-acp`), the dashboard's **Usage** view shows the plan allowance that is
+left in each window (5-hour, weekly, billing period), when it resets, and any
+credits. The gateway reads it through each CLI's own official interface and
+login: `agy -p /usage --output-format json` (answered locally, no model turn),
+`codex app-server` `account/rateLimits/read`, and `grok agent stdio`
+`_x.ai/billing`. Answers are cached for a minute; API-key logins have no plan
+quota and are not shown. The data is also available from
+`GET /api/telemetry/quota` (see the [API reference](api.md)).
+
 ## Optimization modes
 
 Liftgate rewrites harness traffic before forwarding it. The policy has five

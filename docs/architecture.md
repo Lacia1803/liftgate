@@ -174,6 +174,7 @@ working directory.
 | `crates/liftgate-tool-virtualizer` | zero-cost, trait-driven (`HarnessToolProfile`) 3-tier tool virtualizer for loopback MCP (`mcp_lg_*`) and native API tools, slack-slot backfill, 0-RTT search index and preflight validator: no async runtime, HTTP or I/O |
 | `crates/liftgate-provider-registry` | `providers.json`, the `0600` credential vault, request routing, session pins and continuation / thinking-signature stores, with typed errors and atomic writes: no async runtime or HTTP |
 | `crates/liftgate-provider-stateful` | cross-platform process-tree supervision (`job.rs`), `StdioRpcPeer`, the stateful session pool and the `codex app-server` / `grok` ACP dialects |
+| `crates/liftgate-provider-quota` | plan quota of stateful providers through their official CLIs (`agy -p /usage`, `codex app-server` `account/rateLimits/read`, `grok` `_x.ai/billing`): zero-sized `QuotaSource` drivers dispatched by a one-byte enum, bounded supervised probes, pure parsers and a single-flight TTL cache |
 | `crates/liftgate-provider-http` | dual-mode HTTP/SSE transport and streaming codecs for OpenAI Responses, Anthropic Messages and Gemini |
 | `crates/liftgate-harness` | synchronous per-harness client adapters (`claude`, `codex`, `opencode`, `omp`), structure-preserving YAML/TOML/JSON editors, displaced-config ledger, CLI flag/session-alias normalizers, and executable & Windows shim discovery: no async runtime, HTTP or server dependencies |
 | `crates/liftgate-auto-update` | zero-session-gated idle update scheduler, `auto-update-state.json` ledger and supervised harness updaters |
@@ -192,8 +193,10 @@ liftgate-auto-update-tui   -> liftgate-auto-update
 liftgate-core              -> liftgate-server, liftgate-harness, liftgate-auto-update
 liftgate-auto-update       -> liftgate-harness
 liftgate-server            -> liftgate-provider-registry, liftgate-provider-http,
-                              liftgate-provider-stateful, liftgate-tool-virtualizer
+                              liftgate-provider-quota, liftgate-provider-stateful,
+                              liftgate-tool-virtualizer
 liftgate-provider-http     -> liftgate-provider-stateful (process supervision)
+liftgate-provider-quota    -> liftgate-provider-stateful (process supervision, JSON-RPC)
 all of the above           -> liftgate-types -> liftgate-codemode-js
 ```
 
