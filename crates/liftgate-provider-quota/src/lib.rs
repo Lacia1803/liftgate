@@ -12,6 +12,9 @@
 //! one-byte [`QuotaDriver`] enum dispatches to them with a `match` (no vtables, no boxing);
 //! [`read_quota`] drives any source under one deadline. Parsers are pure functions over the
 //! CLI output, and [`QuotaCache`] coalesces concurrent dashboard reads per provider.
+//!
+//! Failures ([`QuotaError`]) never keep text a CLI produced, so neither the API nor the log can
+//! repeat a token or account id from it.
 
 mod agy;
 mod cache;
@@ -25,9 +28,9 @@ mod transport;
 pub use agy::{AGY_USAGE_ARGS, parse_agy_usage};
 pub use cache::{QuotaCache, QuotaCacheConfig, QuotaReading};
 pub use codex::{parse_codex_account, parse_codex_rate_limits};
-pub use error::QuotaError;
+pub use error::{JsonFault, QuotaError};
 pub use grok::parse_grok_billing;
 pub use probe::{
-    AgyUsage, CodexRateLimits, GrokBilling, QuotaDriver, QuotaLimits, QuotaProbe, QuotaSource,
-    read_quota,
+    AgyUsage, CodexRateLimits, GrokBilling, ProbeLogin, QuotaDriver, QuotaLimits, QuotaProbe,
+    QuotaSource, read_quota,
 };

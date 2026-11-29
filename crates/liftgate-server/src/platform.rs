@@ -301,18 +301,29 @@ pub const ACP_CHILD_ISOLATION_ENV: &[(&str, &str)] = &[
     ("NO_UPDATE_NOTIFIER", "1"),
 ];
 
-/// Scrubs gateway-client variables from an `agy` subprocess (`tokio::process::Command`),
-/// disables interactive prompts/plugin updaters, ensures loopback addresses bypass proxies, and
-/// enforces Liftgate's explicit proxy policy:
+/// The environment every `agy` subprocess gets: gateway-client variables scrubbed, interactive
+/// prompts and plugin updaters off, loopback addresses exempt from proxies, and Liftgate's
+/// explicit proxy policy:
 /// - `Some(proxy)`: forcibly injects `HTTP_PROXY`, `HTTPS_PROXY`, and `ALL_PROXY`.
 /// - `None` (default): clears outbound proxy variables so `agy` connects directly with no proxy.
-pub fn configure_acp_child_env(cmd: &mut tokio::process::Command, agy_proxy: Option<&ProxyUrl>) {
-    for key in CLIENT_ENV_VARS_TO_STRIP {
-        cmd.env_remove(key);
-    }
-    for &(key, val) in ACP_CHILD_ISOLATION_ENV {
-        cmd.env(key, val);
-    }
+///
+/// No key is both removed and set, so applying `remove` before `set` loses nothing.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AcpChildEnv {
+    /// Variables removed from the inherited environment.
+    pub remove: Vec<&'static str>,
+    /// Variables set on top of it.
+    pub set: Vec<(&'static str, String)>,
+}
+
+/// Builds the [`AcpChildEnv`] for `agy_proxy`.
+#[must_use]
+pub fn acp_child_env(agy_proxy: Option<&ProxyUrl>) -> AcpChildEnv {
+    let mut remove = CLIENT_ENV_VARS_TO_STRIP.to_vec();
+    let mut set: Vec<(&'static str, String)> = ACP_CHILD_ISOLATION_ENV
+        .iter()
+        .map(|&(key, val)| (key, val.to_owned()))
+        .collect();
 
     let merged_no_proxy = merge_loopback_no_proxy(
         std::env::var("NO_PROXY")
@@ -320,48 +331,39 @@ pub fn configure_acp_child_env(cmd: &mut tokio::process::Command, agy_proxy: Opt
             .or_else(|| std::env::var("no_proxy").ok())
             .as_deref(),
     );
-    cmd.env("NO_PROXY", &merged_no_proxy);
-    cmd.env("no_proxy", &merged_no_proxy);
+    set.push(("NO_PROXY", merged_no_proxy.clone()));
+    set.push(("no_proxy", merged_no_proxy));
 
-    if let Some(proxy) = agy_proxy {
-        let val = proxy.as_str();
-        for key in OUTBOUND_PROXY_ENV_KEYS {
-            cmd.env(key, val);
-        }
-    } else {
-        for key in OUTBOUND_PROXY_ENV_KEYS {
-            cmd.env_remove(key);
-        }
+    match agy_proxy {
+        Some(proxy) => set.extend(
+            OUTBOUND_PROXY_ENV_KEYS
+                .iter()
+                .map(|&key| (key, proxy.as_str().to_owned())),
+        ),
+        None => remove.extend_from_slice(OUTBOUND_PROXY_ENV_KEYS),
+    }
+    AcpChildEnv { remove, set }
+}
+
+/// Applies [`acp_child_env`] to an `agy` subprocess (`tokio::process::Command`).
+pub fn configure_acp_child_env(cmd: &mut tokio::process::Command, agy_proxy: Option<&ProxyUrl>) {
+    let AcpChildEnv { remove, set } = acp_child_env(agy_proxy);
+    for key in remove {
+        cmd.env_remove(key);
+    }
+    for (key, val) in set {
+        cmd.env(key, val);
     }
 }
 
 /// Synchronous `std::process::Command` counterpart to [`configure_acp_child_env`].
 pub fn configure_acp_std_child_env(cmd: &mut std::process::Command, agy_proxy: Option<&ProxyUrl>) {
-    for key in CLIENT_ENV_VARS_TO_STRIP {
+    let AcpChildEnv { remove, set } = acp_child_env(agy_proxy);
+    for key in remove {
         cmd.env_remove(key);
     }
-    for &(key, val) in ACP_CHILD_ISOLATION_ENV {
+    for (key, val) in set {
         cmd.env(key, val);
-    }
-
-    let merged_no_proxy = merge_loopback_no_proxy(
-        std::env::var("NO_PROXY")
-            .ok()
-            .or_else(|| std::env::var("no_proxy").ok())
-            .as_deref(),
-    );
-    cmd.env("NO_PROXY", &merged_no_proxy);
-    cmd.env("no_proxy", &merged_no_proxy);
-
-    if let Some(proxy) = agy_proxy {
-        let val = proxy.as_str();
-        for key in OUTBOUND_PROXY_ENV_KEYS {
-            cmd.env(key, val);
-        }
-    } else {
-        for key in OUTBOUND_PROXY_ENV_KEYS {
-            cmd.env_remove(key);
-        }
     }
 }
 

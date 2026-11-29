@@ -58,10 +58,10 @@ fn number(value: Option<&Value>) -> Option<f64> {
 /// Converts `_x.ai/billing` into a plan-period meter plus an optional pay-as-you-go cap meter.
 pub fn parse_grok_billing(result: Value) -> Result<QuotaSnapshot, QuotaError> {
     let parsed: BillingResponse = serde_json::from_value(result)
-        .map_err(|e| QuotaError::malformed("`_x.ai/billing` result", e))?;
+        .map_err(|e| QuotaError::malformed("`_x.ai/billing` result", &e))?;
     let config = parsed.config.ok_or(QuotaError::Malformed {
         what: "`_x.ai/billing` returned no billing config",
-        source: None,
+        fault: None,
     })?;
 
     let mut meters = Vec::with_capacity(2);
@@ -74,11 +74,15 @@ pub fn parse_grok_billing(result: Value) -> Result<QuotaSnapshot, QuotaError> {
         .current_period
         .as_ref()
         .and_then(|p| p.kind.as_deref());
+    // The plan window and the spend cap's billing period end on their own dates.
     let period_end = config
         .current_period
         .as_ref()
         .and_then(|p| p.end.as_deref())
-        .or(config.billing_period_end.as_deref())
+        .and_then(rfc3339::parse_unix_ms);
+    let billing_end = config
+        .billing_period_end
+        .as_deref()
         .and_then(rfc3339::parse_unix_ms);
     meters.push(QuotaMeter {
         id: "period".to_owned(),
@@ -106,7 +110,7 @@ pub fn parse_grok_billing(result: Value) -> Result<QuotaSnapshot, QuotaError> {
             label: Some("Pay as you go".to_owned()),
             window_mins: None,
             remaining,
-            resets_at_unix_ms: period_end,
+            resets_at_unix_ms: billing_end,
             status: status_of(remaining),
             note: None,
         });
@@ -160,10 +164,12 @@ mod tests {
 
     #[test]
     fn reads_usage_percent_and_spend_cap() {
-        let snap = parse_grok_billing(json!({"config":{"creditUsagePercent":40,"onDemandCap":{"val":"2000"},"onDemandUsed":{"val":2000},"billingPeriodEnd":"2026-12-06T17:33:23Z"}})).unwrap();
+        let snap = parse_grok_billing(json!({"config":{"creditUsagePercent":40,"currentPeriod":{"type":"USAGE_PERIOD_TYPE_WEEKLY","end":"2026-12-06T17:33:23Z"},"onDemandCap":{"val":"2000"},"onDemandUsed":{"val":2000},"billingPeriodEnd":"2026-12-31T00:00:00Z"}})).unwrap();
         let meters = &snap.groups[0].meters;
         assert!((meters[0].remaining.unwrap().get() - 0.6).abs() < 1e-9);
+        assert_eq!(meters[0].resets_at_unix_ms, Some(1_796_578_403_000));
         assert_eq!(meters[1].status, MeterStatus::Exhausted);
+        assert_eq!(meters[1].resets_at_unix_ms, Some(1_798_675_200_000));
         assert!(parse_grok_billing(json!({"subscription_tier": "x"})).is_err());
     }
 }

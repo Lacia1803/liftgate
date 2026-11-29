@@ -25,7 +25,7 @@ use crate::{
 pub struct QuotaLimits {
     /// Deadline for the whole read (spawn, handshake, answer), computed once.
     pub timeout: Duration,
-    /// Cap on captured stdout and on one JSON-RPC line.
+    /// Cap on everything the CLI writes to stdout during the read.
     pub max_output_bytes: usize,
 }
 
@@ -36,6 +36,16 @@ impl Default for QuotaLimits {
             max_output_bytes: 1024 * 1024,
         }
     }
+}
+
+/// Which credentials the provider's CLI signs in with for a turn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ProbeLogin {
+    /// The CLI's own sign-in (`agy` Google login, `codex login`, `grok login`).
+    Cli,
+    /// An API key, which has no plan quota: the read answers `unsupported` without starting
+    /// the CLI (and without the key ever reaching the probe).
+    ApiKey,
 }
 
 /// How to launch a provider's CLI for a quota read. Equal probes give equal answers, so the
@@ -49,8 +59,7 @@ pub struct QuotaProbe {
     pub env: Vec<(String, String)>,
     /// Variables removed from the inherited environment before `env` is applied.
     pub env_remove: Vec<String>,
-    /// The provider authenticates with an API key instead of the CLI's plan login.
-    pub api_key_login: bool,
+    pub login: ProbeLogin,
     pub limits: QuotaLimits,
 }
 
@@ -65,6 +74,13 @@ pub trait QuotaSource {
     /// Whether a provider profile's own `command_args` start that same mode.
     fn accepts_profile_args(&self) -> bool;
 
+    /// Environment variables that make the CLI sign in with an API key instead of its own
+    /// login when they are set. A turn child inherits them from the gateway, so a probe that
+    /// would inherit one too is an API-key login.
+    fn env_api_keys(&self) -> &'static [&'static str] {
+        &[]
+    }
+
     /// Reads the quota; `deadline` bounds every step of the read.
     fn read(
         &self,
@@ -74,12 +90,20 @@ pub trait QuotaSource {
 }
 
 /// Reads `source` within `probe.limits.timeout` and normalizes the answer (shorter windows
-/// first). Every spawned CLI is killed with its process group when the read finishes, fails,
-/// times out or is dropped.
+/// first). API-key logins answer `unsupported` before anything starts. Every spawned CLI is
+/// killed with its process group when the read finishes, fails, times out or is dropped.
 pub async fn read_quota<S: QuotaSource + Sync>(
     source: &S,
     probe: &QuotaProbe,
 ) -> Result<QuotaSnapshot, QuotaError> {
+    match probe.login {
+        ProbeLogin::ApiKey => {
+            return Err(QuotaError::Unsupported {
+                reason: "API-key logins have no plan quota",
+            });
+        }
+        ProbeLogin::Cli => {}
+    }
     let deadline = Instant::now() + probe.limits.timeout;
     let mut snapshot = timeout_at(deadline, source.read(probe, deadline))
         .await
@@ -124,32 +148,36 @@ impl QuotaSource for AgyUsage {
     ) -> Result<QuotaSnapshot, QuotaError> {
         let out = run_one_shot(probe, deadline).await?;
         let parsed = parse_agy_usage(&String::from_utf8_lossy(&out.stdout));
-        if out.success {
+        if out.status.success() {
             return parsed;
         }
         match parsed {
             // A failing CLI that still printed its JSON verdict explains itself best.
-            Ok(_) | Err(QuotaError::Upstream { .. }) => parsed,
-            Err(_) => Err(out.into_exit_error(probe)),
+            Ok(_) | Err(QuotaError::Reported { .. }) => parsed,
+            Err(_) => Err(out.exit_error(probe)),
         }
     }
 }
 
 impl QuotaSource for CodexRateLimits {
-    fn default_args(&self, _program: &Path) -> Vec<String> {
-        vec!["app-server".to_owned()]
+    /// The same mode and flags as a turn (`codex app-server` with the browser and shell
+    /// features off).
+    fn default_args(&self, program: &Path) -> Vec<String> {
+        StatefulDialect::CodexAppServer.default_args_for_program(program, false)
     }
 
     fn accepts_profile_args(&self) -> bool {
         true
     }
 
+    // `codex app-server` signs in with a key only through `account/login/start`, and
+    // `account/read` reports which login it uses, so no variable needs checking up front.
+
     async fn read(
         &self,
         probe: &QuotaProbe,
         deadline: Instant,
     ) -> Result<QuotaSnapshot, QuotaError> {
-        reject_api_key_login(probe)?;
         let rpc = RpcSession::spawn(probe, deadline)?;
         let _: Value = rpc
             .request(
@@ -178,12 +206,16 @@ impl QuotaSource for GrokBilling {
         true
     }
 
+    /// `grok` reads `XAI_API_KEY` from its environment (that is how API-key profiles reach it).
+    fn env_api_keys(&self) -> &'static [&'static str] {
+        ProviderDriverKind::GrokAcp.child_api_key_envs()
+    }
+
     async fn read(
         &self,
         probe: &QuotaProbe,
         deadline: Instant,
     ) -> Result<QuotaSnapshot, QuotaError> {
-        reject_api_key_login(probe)?;
         let rpc = RpcSession::spawn(probe, deadline)?;
         let _: Value = rpc
             .request(
@@ -197,16 +229,6 @@ impl QuotaSource for GrokBilling {
             )
             .await?;
         parse_grok_billing(rpc.request("_x.ai/billing", json!({})).await?)
-    }
-}
-
-fn reject_api_key_login(probe: &QuotaProbe) -> Result<(), QuotaError> {
-    if probe.api_key_login {
-        Err(QuotaError::Unsupported {
-            reason: "API-key logins have no plan quota",
-        })
-    } else {
-        Ok(())
     }
 }
 
@@ -250,6 +272,14 @@ impl QuotaSource for QuotaDriver {
         }
     }
 
+    fn env_api_keys(&self) -> &'static [&'static str] {
+        match self {
+            Self::Agy(s) => s.env_api_keys(),
+            Self::Codex(s) => s.env_api_keys(),
+            Self::Grok(s) => s.env_api_keys(),
+        }
+    }
+
     async fn read(
         &self,
         probe: &QuotaProbe,
@@ -282,7 +312,7 @@ mod tests {
             cwd: std::env::temp_dir(),
             env: Vec::new(),
             env_remove: Vec::new(),
-            api_key_login: false,
+            login: ProbeLogin::Cli,
             limits: QuotaLimits::default(),
         }
     }
@@ -326,13 +356,11 @@ mod tests {
     #[tokio::test]
     async fn api_key_logins_are_unsupported_without_spawning() {
         let mut p = probe("/definitely/not/a/liftgate-cli", &[]);
-        p.api_key_login = true;
-        for driver in [
-            QuotaDriver::Codex(CodexRateLimits),
-            QuotaDriver::Grok(GrokBilling),
-        ] {
+        p.login = ProbeLogin::ApiKey;
+        for driver in ALL {
             let err = read_quota(&driver, &p).await.unwrap_err();
-            assert_eq!(err.kind(), QuotaFailureKind::Unsupported);
+            // A spawn attempt would have failed with "not installed" instead.
+            assert_eq!(err.kind(), QuotaFailureKind::Unsupported, "{driver:?}");
         }
     }
 
@@ -362,12 +390,12 @@ mod tests {
             .collect();
         assert_eq!(ids, ["h", "w"], "shorter windows first");
 
-        let failed = probe("/bin/sh", &["-c", "echo boom >&2; exit 3"]);
+        let failed = probe("/bin/sh", &["-c", "echo 'token sk-123' >&2; exit 3"]);
         let failure = read_quota(&AgyUsage, &failed)
             .await
             .unwrap_err()
             .to_failure();
-        assert_eq!(failure.message, "exit status 3: boom");
+        assert_eq!(failure.message, "`/bin/sh` exited with status 3");
     }
 
     #[cfg(unix)]
@@ -392,11 +420,61 @@ mod tests {
         assert_eq!(snap.plan.as_deref(), Some("plus"));
         assert!((snap.groups[0].meters[0].remaining.unwrap().get() - 0.6).abs() < 1e-9);
 
+        // An older CLI without the method is "unsupported", not a transient upstream error.
         let grok = r#"read -r a; echo '{"jsonrpc":"2.0","id":1,"result":{}}'; read -r b; echo '{"jsonrpc":"2.0","id":2,"error":{"code":-32601,"message":"Method not found"}}'; sleep 5"#;
-        let failure = read_quota(&GrokBilling, &probe("/bin/sh", &["-c", grok]))
+        let err = read_quota(&GrokBilling, &probe("/bin/sh", &["-c", grok]))
             .await
             .unwrap_err();
-        assert_eq!(failure.kind(), QuotaFailureKind::Upstream);
-        assert_eq!(failure.to_failure().message, "Method not found");
+        assert_eq!(err.kind(), QuotaFailureKind::Unsupported);
+        assert_eq!(
+            err.to_failure().message,
+            "this CLI version has no `_x.ai/billing` method"
+        );
+
+        // Other JSON-RPC errors keep their code, never the CLI's message text.
+        let failing = r#"read -r a; echo '{"jsonrpc":"2.0","id":1,"result":{}}'; read -r b; echo '{"jsonrpc":"2.0","id":2,"error":{"code":-32603,"message":"proxy http://user:secret@10.0.0.1 refused"}}'; sleep 5"#;
+        let failure = read_quota(&GrokBilling, &probe("/bin/sh", &["-c", failing]))
+            .await
+            .unwrap_err()
+            .to_failure();
+        assert_eq!(failure.kind, QuotaFailureKind::Upstream);
+        assert_eq!(
+            failure.message,
+            "`_x.ai/billing` failed with JSON-RPC error -32603"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_rpc_cli_that_exits_after_its_handshake_fails_fast() {
+        // Answers `initialize`, then exits before the billing request arrives.
+        let p = probe(
+            "/bin/sh",
+            &[
+                "-c",
+                r#"read -r a; echo '{"jsonrpc":"2.0","id":1,"result":{}}'"#,
+            ],
+        );
+        let started = std::time::Instant::now();
+        let err = read_quota(&GrokBilling, &p).await.unwrap_err();
+        assert!(matches!(err, QuotaError::ChannelClosed), "{err:?}");
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "waited for the deadline"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rpc_output_is_capped_in_total_not_per_line() {
+        // Every notification line is small; together they pass the cap before any answer.
+        let flood = r#"read -r a; while :; do echo '{"method":"noise","params":{"pad":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}}'; done"#;
+        let mut p = probe("/bin/sh", &["-c", flood]);
+        p.limits.max_output_bytes = 64 * 1024;
+        let err = read_quota(&GrokBilling, &p).await.unwrap_err();
+        assert!(
+            matches!(err, QuotaError::OutputTooLarge { limit } if limit == 64 * 1024),
+            "{err:?}"
+        );
     }
 }

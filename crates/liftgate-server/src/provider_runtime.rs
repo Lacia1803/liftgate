@@ -377,6 +377,37 @@ impl ProviderRuntimeRegistry {
     }
 }
 
+/// The environment a stateful provider child (`codex app-server`, `grok`) gets on top of the
+/// gateway's: the profile's API key under the driver's variables (when it has one), Codex's
+/// upstream base URL, and the effective proxy. Quota probes use the same builder without a key,
+/// so they run the CLI exactly as a turn does.
+pub(crate) fn stateful_child_env(
+    profile: &ProviderProfileConfig,
+    api_key: Option<&str>,
+    proxy: Option<&ProxyUrl>,
+) -> Vec<(String, String)> {
+    let mut env = Vec::new();
+    if let Some(key) = api_key {
+        for env_name in profile.driver.child_api_key_envs() {
+            env.push(((*env_name).to_owned(), key.to_owned()));
+        }
+    }
+    if matches!(profile.driver, ProviderDriverKind::CodexAppServer) {
+        let upstream_base = profile
+            .endpoint
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("https://api.openai.com/v1");
+        env.push(("OPENAI_BASE_URL".to_owned(), upstream_base.to_owned()));
+    }
+    if let Some(p) = proxy {
+        env.push(("HTTPS_PROXY".to_owned(), p.as_str().to_owned()));
+        env.push(("HTTP_PROXY".to_owned(), p.as_str().to_owned()));
+    }
+    env
+}
+
 /// Upstream definition text of one HTTP wire tool: its grammar when sent as a freeform custom tool.
 fn native_wire_definition(tool: &NativeWireTool) -> (ForwardedToolKind, String) {
     if tool.is_custom_freeform {
@@ -2306,26 +2337,11 @@ fn execute_stateful_dialect_turn(
 
     let (full_prompt_text, full_turn_images) = format_stateful_prompt_slice(&conv_msgs);
 
-    let mut env = Vec::new();
-    if let Some(ref k) = resolved.api_key {
-        for env_name in resolved.profile.driver.child_api_key_envs() {
-            env.push(((*env_name).to_owned(), k.clone()));
-        }
-    }
-    if matches!(resolved.profile.driver, ProviderDriverKind::CodexAppServer) {
-        let upstream_base = resolved
-            .profile
-            .endpoint
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("https://api.openai.com/v1");
-        env.push(("OPENAI_BASE_URL".to_owned(), upstream_base.to_owned()));
-    }
-    if let Some(ref p) = resolved.effective_proxy {
-        env.push(("HTTPS_PROXY".to_owned(), p.as_str().to_owned()));
-        env.push(("HTTP_PROXY".to_owned(), p.as_str().to_owned()));
-    }
+    let env = stateful_child_env(
+        &resolved.profile,
+        resolved.api_key.as_deref(),
+        resolved.effective_proxy.as_ref(),
+    );
 
     let spawn_cfg = StdioSpawnConfig {
         program,

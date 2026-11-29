@@ -3,7 +3,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { RotateCw } from "lucide-react";
 import { Button, Card, Meter, Pill, ProviderBadge } from "@/components/ui";
 import { useGateway } from "@/hooks/gateway";
-import { errorMessage, isUnsupported } from "@/lib/api";
+import { ApiError, type GatewayClient, errorMessage, isUnsupported } from "@/lib/api";
 import { formatDateTime } from "@/lib/format";
 import { useI18n } from "@/lib/i18n";
 import { isStatefulProvider } from "@/lib/provider";
@@ -40,7 +40,10 @@ const AT_BAR = "col-[1/-1] row-[2] @min-[520px]:col-[2] @min-[520px]:row-[1]";
 const AT_VALUE = "col-[3] row-[1] text-right";
 const AT_RESET = "col-[2] row-[1] @min-[520px]:col-[4]";
 
-/** One provider: its last answer (kept on screen while it is read again), or why the request failed. */
+/**
+ * One provider: its last answer (kept on screen while it is read again, and after a failed
+ * re-read, which then shows as stale), or why the request failed.
+ */
 interface Row {
   quota: ProviderQuota | null;
   /** The gateway has no quota source for this provider. */
@@ -49,42 +52,65 @@ interface Row {
   requestError: string | null;
 }
 
-/** Last answer per gateway and provider, so coming back to the view paints at once. */
-const remembered = new Map<string, ProviderQuota>();
+/** Last answer per gateway client and provider, so coming back to the view paints at once. */
+const remembered = new WeakMap<GatewayClient, Map<string, ProviderQuota>>();
+
+function memoryOf(client: GatewayClient): Map<string, ProviderQuota> {
+  let memory = remembered.get(client);
+  if (!memory) {
+    memory = new Map();
+    remembered.set(client, memory);
+  }
+  return memory;
+}
+
+/** The gateway refused the credentials: an old answer must not stay on screen. */
+function isAuthFailure(err: unknown): boolean {
+  return err instanceof ApiError && (err.status === 401 || err.status === 403);
+}
 
 /**
  * Reads each provider on its own request, so a fast CLI is not held back by a slow one.
- * Re-reads after every finished turn (the gateway's short cache absorbs bursts) and on demand.
+ * Re-reads after every finished turn (the gateway's short cache absorbs bursts) and on demand;
+ * only the latest request per provider may write its row.
  */
 function useProviderQuotas(ids: readonly string[], revision: number) {
-  const { client, baseUrl } = useGateway();
-  const scope = `${baseUrl}|${client.demo}`;
+  const { client } = useGateway();
   const [rows, setRows] = useState<Record<string, Row>>({});
   const [unsupported, setUnsupported] = useState(false);
   const [forcing, setForcing] = useState(0);
-  const scopeRef = useRef(scope);
-  const inflight = useRef(new Map<string, number>());
+  const clientRef = useRef(client);
+  /** Generation of the latest request per provider. */
+  const latest = useRef(new Map<string, number>());
+  /** Providers whose latest request is still outstanding. */
+  const busy = useRef(new Set<string>());
+  const nextGeneration = useRef(0);
 
+  // Declared before the read effect so a new client is reset before it is read.
   useEffect(() => {
-    scopeRef.current = scope;
-    inflight.current = new Map();
+    clientRef.current = client;
+    latest.current = new Map();
+    busy.current = new Set();
     setRows({});
     setUnsupported(false);
     setForcing(0);
-  }, [scope]);
+  }, [client]);
 
   const read = useCallback(
     (targets: readonly string[], force: boolean) => {
-      const at = scopeRef.current;
-      const pending = inflight.current;
+      const memory = memoryOf(client);
+      const owns = (id: string, generation: number) =>
+        clientRef.current === client && latest.current.get(id) === generation;
       for (const id of targets) {
-        if (!force && (pending.get(id) ?? 0) > 0) continue;
-        pending.set(id, (pending.get(id) ?? 0) + 1);
+        if (!force && busy.current.has(id)) continue;
+        const generation = ++nextGeneration.current;
+        latest.current.set(id, generation);
+        busy.current.add(id);
         if (force) setForcing((n) => n + 1);
         setRows((prev) => ({
           ...prev,
           [id]: {
-            quota: prev[id]?.quota ?? remembered.get(`${at}|${id}`) ?? null,
+            quota: prev[id]?.quota ?? memory.get(id) ?? null,
             absent: false,
             requestError: null,
             loading: true,
@@ -94,23 +120,31 @@ function useProviderQuotas(ids: readonly string[], revision: number) {
           .quota({ provider: id, refresh: force })
           .then(
             (report) => {
-              if (scopeRef.current !== at) return;
               const quota = report.providers.find((p) => p.provider_id === id) ?? null;
-              if (quota) remembered.set(`${at}|${id}`, quota);
+              if (!owns(id, generation)) return;
+              if (quota) memory.set(id, quota);
+              else memory.delete(id);
               setRows((prev) => ({ ...prev, [id]: { quota, absent: quota === null, loading: false, requestError: null } }));
             },
             (err: unknown) => {
-              if (scopeRef.current !== at) return;
+              if (!owns(id, generation)) return;
               if (isUnsupported(err)) setUnsupported(true);
+              const keep = !isAuthFailure(err);
+              if (!keep) memory.delete(id);
               setRows((prev) => ({
                 ...prev,
-                [id]: { quota: prev[id]?.quota ?? null, absent: false, loading: false, requestError: errorMessage(err) },
+                [id]: {
+                  quota: keep ? (prev[id]?.quota ?? null) : null,
+                  absent: false,
+                  loading: false,
+                  requestError: errorMessage(err),
+                },
               }));
             },
           )
           .finally(() => {
-            if (scopeRef.current !== at) return;
-            pending.set(id, Math.max(0, (pending.get(id) ?? 1) - 1));
+            if (clientRef.current !== client) return;
+            if (latest.current.get(id) === generation) busy.current.delete(id);
             if (force) setForcing((n) => Math.max(0, n - 1));
           });
       }
@@ -121,12 +155,47 @@ function useProviderQuotas(ids: readonly string[], revision: number) {
   const idsKey = ids.join("\n");
   useEffect(() => {
     if (idsKey) read(idsKey.split("\n"), false);
-  }, [idsKey, revision, scope, read]);
+  }, [idsKey, revision, read]);
   const refresh = useCallback(() => {
     if (idsKey) read(idsKey.split("\n"), true);
   }, [idsKey, read]);
 
   return { rows, unsupported, forcing: forcing > 0, refresh };
+}
+
+/** Grace after a window resets before reading it again, so the CLI already reports the refill. */
+const RESET_GRACE = 5_000;
+
+/**
+ * Reads again once each reported reset has passed, so a used-up meter refills on screen. Runs on
+ * its own timer (re-armed at most a day apart, the longest wait browsers keep exact); each reset
+ * triggers one read.
+ */
+function useRefreshAfterResets(resets: readonly number[], refresh: () => void): void {
+  const handled = useRef(new Set<number>());
+  const [rearm, setRearm] = useState(0);
+  const key = [...new Set(resets)].sort((a, b) => a - b).join(",");
+  useEffect(() => {
+    const due = key
+      .split(",")
+      .filter(Boolean)
+      .map(Number)
+      .find((at) => !handled.current.has(at));
+    if (due === undefined) return;
+    const wait = due + RESET_GRACE - Date.now();
+    const timer = window.setTimeout(
+      () => {
+        if (Date.now() < due + RESET_GRACE) {
+          setRearm((n) => n + 1);
+          return;
+        }
+        handled.current.add(due);
+        refresh();
+      },
+      Math.min(Math.max(0, wait), DAY),
+    );
+    return () => window.clearTimeout(timer);
+  }, [key, rearm, refresh]);
 }
 
 /** Re-renders every minute so countdowns and the "updated" age stay current. */
@@ -163,7 +232,8 @@ function formatSpan(ms: number, t: QuotaText): string {
 
 /** Rounded down, so "1%" never hides a meter that is about to run out. */
 function formatShare(share: number): string {
-  const pct = share * 100;
+  // Snap float noise first (0.29 * 100 is 28.999…), then round down.
+  const pct = Math.round(share * 1e6) / 1e4;
   if (pct >= 10) return `${Math.floor(pct)}%`;
   if (pct >= 0.1) return `${(Math.floor(pct * 10) / 10).toFixed(1)}%`;
   return "<0.1%";
@@ -264,6 +334,8 @@ function ProviderRow({ id, row, now, t }: { id: string; row: Row | undefined; no
   const groups = snap?.groups.filter((g) => g.meters.length > 0) ?? [];
   const failure =
     quota?.error ?? (row?.requestError && !quota ? { kind: "request", message: row.requestError } : null);
+  // A failed re-read keeps the last answer on screen, marked as not current.
+  const stale = quota && row?.requestError ? row.requestError : null;
 
   let body: React.ReactNode;
   if (failure) {
@@ -303,6 +375,11 @@ function ProviderRow({ id, row, now, t }: { id: string; row: Row | undefined; no
       <div className={PROVIDER_HEAD} title={snap?.note ?? undefined}>
         <div className={cn(LINE_H, "flex min-w-0 items-center overflow-hidden")}>
           <ProviderBadge id={id} />
+          {stale && (
+            <span className="ml-2 shrink-0" title={stale}>
+              <Pill tone="warn">{t.stale}</Pill>
+            </span>
+          )}
         </div>
         {facts.length > 0 && (
           <div className="text-[11.5px] leading-4 text-fg-3">
@@ -344,25 +421,21 @@ export function QuotaPanel(): React.JSX.Element | null {
     return !(kind && SILENT_FAILURES.has(kind));
   });
 
-  // Read again just after the next window resets, so a used-up meter refills on screen.
-  let nextReset = Number.POSITIVE_INFINITY;
   let fetchedAt = Number.POSITIVE_INFINITY;
+  const resets: number[] = [];
   for (const id of visible) {
     const quota = rows[id]?.quota;
     if (!quota?.snapshot) continue;
     fetchedAt = Math.min(fetchedAt, quota.fetched_at_unix_ms);
     for (const group of quota.snapshot.groups) {
       for (const meter of group.meters) {
-        const at = meter.resets_at_unix_ms ?? 0;
-        if (at > now && at < nextReset) nextReset = at;
+        const at = meter.resets_at_unix_ms;
+        // A reset the answer already reflects needs no second read.
+        if (at != null && at > quota.fetched_at_unix_ms && meter.status !== "paused") resets.push(at);
       }
     }
   }
-  useEffect(() => {
-    if (!Number.isFinite(nextReset)) return;
-    const timer = window.setTimeout(refresh, Math.min(Math.max(0, nextReset - Date.now()) + 5_000, DAY));
-    return () => window.clearTimeout(timer);
-  }, [nextReset, refresh]);
+  useRefreshAfterResets(resets, refresh);
 
   if (unsupported || visible.length === 0) return null;
 

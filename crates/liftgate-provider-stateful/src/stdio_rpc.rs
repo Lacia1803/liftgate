@@ -125,14 +125,6 @@ pub struct StdioRpcPeer {
 impl StdioRpcPeer {
     /// Spawns a supervised child process in its own OS process group and starts framing tasks.
     pub fn spawn(cfg: &StdioSpawnConfig) -> Result<Self, StatefulRpcError> {
-        Self::spawn_with_env_removed(cfg, &[])
-    }
-
-    /// [`Self::spawn`], first removing `env_remove` from the inherited environment.
-    pub fn spawn_with_env_removed(
-        cfg: &StdioSpawnConfig,
-        env_remove: &[String],
-    ) -> Result<Self, StatefulRpcError> {
         let mut cmd = Command::new(&cfg.program);
         cmd.args(&cfg.args)
             .current_dir(&cfg.cwd)
@@ -141,9 +133,6 @@ impl StdioRpcPeer {
             .stderr(Stdio::null())
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("GIT_PAGER", "cat");
-        for key in env_remove {
-            cmd.env_remove(key);
-        }
         for (k, v) in &cfg.env {
             cmd.env(k, v);
         }

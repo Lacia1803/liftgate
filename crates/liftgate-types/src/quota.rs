@@ -42,7 +42,8 @@ impl RemainingFraction {
     /// Remaining share derived from a "used percent" (`0..=100`, clamped).
     #[must_use]
     pub fn from_used_percent(used: f64) -> Option<Self> {
-        Self::saturating(1.0 - used / 100.0)
+        // `(100 - used) / 100` keeps whole percentages exact (80 used is 0.2, not 0.1999…).
+        Self::saturating((100.0 - used) / 100.0)
     }
 
     #[must_use]
@@ -212,6 +213,10 @@ mod tests {
         assert_eq!(
             RemainingFraction::from_used_percent(100.0),
             Some(RemainingFraction::EMPTY)
+        );
+        assert_eq!(
+            RemainingFraction::from_used_percent(80.0).map(RemainingFraction::get),
+            Some(0.2)
         );
     }
 

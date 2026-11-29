@@ -1,24 +1,24 @@
 //! `GET /api/telemetry/quota`: reads every enabled stateful provider's plan quota through its
-//! official CLI ([`liftgate_provider_quota`]) and the provider's own spawn settings.
+//! official CLI ([`liftgate_provider_quota`]) with the same program, arguments, environment and proxy
+//! a turn child of that provider gets.
 
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use liftgate_provider_quota::{QuotaDriver, QuotaLimits, QuotaProbe, QuotaReading, QuotaSource};
+use liftgate_provider_quota::{
+    ProbeLogin, QuotaDriver, QuotaLimits, QuotaProbe, QuotaReading, QuotaSource,
+};
 use liftgate_provider_registry::which_in_path;
 use liftgate_types::{
     config::ProxyUrl,
-    provider::{ProviderId, ProviderProfileConfig},
+    provider::{ApiKeySource, ProviderId, ProviderProfileConfig},
     quota::{ProviderQuota, QuotaReport},
 };
 use tokio::task::JoinSet;
 
 use crate::{
-    platform::{
-        ACP_CHILD_ISOLATION_ENV, CLIENT_ENV_VARS_TO_STRIP, OUTBOUND_PROXY_ENV_KEYS,
-        merge_loopback_no_proxy,
-    },
-    provider_runtime::ProviderRuntimeRegistry,
+    platform::acp_child_env,
+    provider_runtime::{ProviderRuntimeRegistry, stateful_child_env},
 };
 
 /// What a quota read needs from the running gateway besides the registry.
@@ -39,28 +39,29 @@ pub async fn read_quota_report(
     only: Option<ProviderId>,
     force: bool,
 ) -> QuotaReport {
-    let profiles = registry.config_snapshot().providers;
+    // One snapshot decides eligibility, command and proxy, so a concurrent edit cannot mix
+    // two versions of a profile.
+    let profiles = registry.profiles_with_effective_proxy();
     registry
         .quota_cache()
-        .retain(|key| profiles.iter().any(|p| p.id.as_str() == key));
+        .retain(|key| profiles.iter().any(|(p, _)| p.id.as_str() == key));
 
     let mut reads = JoinSet::new();
-    for (index, profile) in profiles.into_iter().enumerate() {
+    for (index, (profile, proxy)) in profiles.into_iter().enumerate() {
         if !profile.enabled || only.as_ref().is_some_and(|id| *id != profile.id) {
             continue;
         }
         let Some(driver) = QuotaDriver::for_driver(profile.driver) else {
             continue;
         };
-        let Ok((profile, api_key, proxy)) = registry.probe_target(&profile.id) else {
-            continue;
-        };
-        let probe = build_probe(driver, &profile, api_key.is_some(), proxy.as_ref(), &ctx);
+        let probe = build_probe(driver, &profile, proxy.as_ref(), &ctx, |k| {
+            std::env::var(k).ok()
+        });
         let registry = Arc::clone(&registry);
         reads.spawn(async move {
             let reading = registry
                 .quota_cache()
-                .read(profile.id.as_str(), &driver, &probe, force)
+                .read(profile.id.as_str(), driver, probe, force)
                 .await;
             (index, provider_quota(&profile, reading))
         });
@@ -99,6 +100,30 @@ fn provider_quota(profile: &ProviderProfileConfig, reading: QuotaReading) -> Pro
     }
 }
 
+/// A profile with configured API-key auth signs its CLI in with that key (resolvable or not);
+/// a CLI-login profile still does when the gateway passes down a non-empty key variable the
+/// CLI reads. Either way there is no plan quota to read.
+fn probe_login(
+    driver: QuotaDriver,
+    profile: &ProviderProfileConfig,
+    env: impl Fn(&str) -> Option<String>,
+) -> ProbeLogin {
+    match profile.auth {
+        ApiKeySource::Env { .. } | ApiKeySource::Stored => ProbeLogin::ApiKey,
+        ApiKeySource::None => {
+            let inherited = driver
+                .env_api_keys()
+                .iter()
+                .any(|key| env(key).is_some_and(|v| !v.trim().is_empty()));
+            if inherited {
+                ProbeLogin::ApiKey
+            } else {
+                ProbeLogin::Cli
+            }
+        }
+    }
+}
+
 fn resolve_program(
     driver: QuotaDriver,
     profile: &ProviderProfileConfig,
@@ -117,9 +142,9 @@ fn resolve_program(
 fn build_probe(
     driver: QuotaDriver,
     profile: &ProviderProfileConfig,
-    api_key_login: bool,
     proxy: Option<&ProxyUrl>,
     ctx: &QuotaContext,
+    env: impl Fn(&str) -> Option<String>,
 ) -> QuotaProbe {
     let program = resolve_program(driver, profile, ctx);
     let args = if driver.accepts_profile_args() && !profile.command_args.is_empty() {
@@ -127,64 +152,37 @@ fn build_probe(
     } else {
         driver.default_args(&program)
     };
-    let (env, env_remove) = match driver {
-        QuotaDriver::Agy(_) => agy_env(proxy),
-        QuotaDriver::Codex(_) | QuotaDriver::Grok(_) => (stdio_env(proxy), Vec::new()),
+    let (env_set, env_remove) = match driver {
+        QuotaDriver::Agy(_) => {
+            let child = acp_child_env(proxy);
+            (
+                child
+                    .set
+                    .into_iter()
+                    .map(|(k, v)| (k.to_owned(), v))
+                    .collect(),
+                child.remove.into_iter().map(str::to_owned).collect(),
+            )
+        }
+        // The turn child's environment without a key: API-key logins never get here.
+        QuotaDriver::Codex(_) | QuotaDriver::Grok(_) => {
+            (stateful_child_env(profile, None, proxy), Vec::new())
+        }
     };
     QuotaProbe {
+        login: probe_login(driver, profile, env),
         program,
         args,
         cwd: ctx.cwd.clone(),
-        env,
+        env: env_set,
         env_remove,
-        api_key_login,
         limits: ctx.limits,
     }
 }
 
-/// The same environment policy as the gateway's `agy acp` child
-/// (`platform::configure_acp_child_env`).
-fn agy_env(proxy: Option<&ProxyUrl>) -> (Vec<(String, String)>, Vec<String>) {
-    let mut remove: Vec<String> = CLIENT_ENV_VARS_TO_STRIP
-        .iter()
-        .map(|k| (*k).to_owned())
-        .collect();
-    let mut env: Vec<(String, String)> = ACP_CHILD_ISOLATION_ENV
-        .iter()
-        .map(|&(k, v)| (k.to_owned(), v.to_owned()))
-        .collect();
-    let no_proxy = merge_loopback_no_proxy(
-        std::env::var("NO_PROXY")
-            .ok()
-            .or_else(|| std::env::var("no_proxy").ok())
-            .as_deref(),
-    );
-    env.push(("NO_PROXY".to_owned(), no_proxy.clone()));
-    env.push(("no_proxy".to_owned(), no_proxy));
-    match proxy {
-        Some(proxy) => env.extend(
-            OUTBOUND_PROXY_ENV_KEYS
-                .iter()
-                .map(|k| ((*k).to_owned(), proxy.as_str().to_owned())),
-        ),
-        None => remove.extend(OUTBOUND_PROXY_ENV_KEYS.iter().map(|k| (*k).to_owned())),
-    }
-    (env, remove)
-}
-
-/// The proxy a stateful turn child gets; credentials stay the CLI's own login.
-fn stdio_env(proxy: Option<&ProxyUrl>) -> Vec<(String, String)> {
-    proxy.map_or_else(Vec::new, |p| {
-        vec![
-            ("HTTPS_PROXY".to_owned(), p.as_str().to_owned()),
-            ("HTTP_PROXY".to_owned(), p.as_str().to_owned()),
-        ]
-    })
-}
-
 #[cfg(test)]
 mod tests {
-    use liftgate_provider_quota::{AgyUsage, CodexRateLimits};
+    use liftgate_provider_quota::{AgyUsage, CodexRateLimits, GrokBilling};
     use liftgate_types::provider::ProviderDriverKind;
 
     use super::*;
@@ -197,45 +195,69 @@ mod tests {
         }
     }
 
+    fn profile(id: &str, kind: ProviderDriverKind) -> ProviderProfileConfig {
+        ProviderProfileConfig::builtin(ProviderId::try_new(id).unwrap(), kind)
+    }
+
+    fn no_env(_: &str) -> Option<String> {
+        None
+    }
+
     #[test]
     fn agy_uses_the_gateway_binary_and_usage_args_and_strips_client_keys() {
-        let mut profile = ProviderProfileConfig::builtin(
-            ProviderId::try_new("agy").unwrap(),
-            ProviderDriverKind::AgyAcp,
-        );
-        profile.command_args = vec!["acp".to_owned()];
-        let probe = build_probe(QuotaDriver::Agy(AgyUsage), &profile, false, None, &ctx());
+        let mut agy = profile("agy", ProviderDriverKind::AgyAcp);
+        agy.command_args = vec!["acp".to_owned()];
+        let probe = build_probe(QuotaDriver::Agy(AgyUsage), &agy, None, &ctx(), no_env);
         assert_eq!(probe.program, PathBuf::from("/opt/agy"));
         assert_eq!(probe.args, ["-p", "/usage", "--output-format", "json"]);
         assert!(probe.env_remove.iter().any(|k| k == "OPENAI_API_KEY"));
         assert!(probe.env_remove.iter().any(|k| k == "HTTPS_PROXY"));
         assert_eq!(probe.cwd, PathBuf::from("/tmp/iso"));
+        assert_eq!(probe.login, ProbeLogin::Cli);
     }
 
     #[test]
-    fn stdio_providers_keep_profile_args_and_get_the_proxy() {
-        let mut profile = ProviderProfileConfig::builtin(
-            ProviderId::try_new("codex-app-server").unwrap(),
-            ProviderDriverKind::CodexAppServer,
-        );
-        profile.command = Some(PathBuf::from("/usr/bin/codex"));
-        profile.command_args = vec!["app-server".to_owned(), "--x".to_owned()];
+    fn codex_keeps_profile_args_and_gets_the_turn_environment() {
+        let mut codex = profile("codex-app-server", ProviderDriverKind::CodexAppServer);
+        codex.command = Some(PathBuf::from("/usr/bin/codex"));
+        codex.command_args = vec!["app-server".to_owned(), "--x".to_owned()];
         let proxy = ProxyUrl::try_new("http://127.0.0.1:7890").ok();
         let probe = build_probe(
             QuotaDriver::Codex(CodexRateLimits),
-            &profile,
-            true,
+            &codex,
             proxy.as_ref(),
             &ctx(),
+            no_env,
         );
         assert_eq!(probe.program, PathBuf::from("/usr/bin/codex"));
         assert_eq!(probe.args, ["app-server", "--x"]);
-        assert!(probe.api_key_login);
-        assert!(
-            probe
-                .env
-                .iter()
-                .any(|(k, v)| k == "HTTPS_PROXY" && v.starts_with("http://127.0.0.1"))
-        );
+        assert_eq!(probe.login, ProbeLogin::Cli);
+        let has = |key: &str| probe.env.iter().any(|(k, _)| k == key);
+        assert!(has("OPENAI_BASE_URL"));
+        assert!(has("HTTPS_PROXY"));
+    }
+
+    #[test]
+    fn api_key_profiles_and_inherited_keys_are_api_key_logins() {
+        let mut stored = profile("codex-app-server", ProviderDriverKind::CodexAppServer);
+        stored.auth = ApiKeySource::Stored;
+        let codex = QuotaDriver::Codex(CodexRateLimits);
+        assert_eq!(probe_login(codex, &stored, no_env), ProbeLogin::ApiKey);
+
+        let mut env_auth = profile("grok-acp", ProviderDriverKind::GrokAcp);
+        env_auth.auth = ApiKeySource::Env {
+            var: "UNSET_FOR_TEST".to_owned(),
+        };
+        let grok = QuotaDriver::Grok(GrokBilling);
+        assert_eq!(probe_login(grok, &env_auth, no_env), ProbeLogin::ApiKey);
+
+        let cli = profile("grok-acp", ProviderDriverKind::GrokAcp);
+        let xai = |k: &str| (k == "XAI_API_KEY").then(|| "xai-test".to_owned());
+        let blank = |k: &str| (k == "XAI_API_KEY").then(|| " ".to_owned());
+        assert_eq!(probe_login(grok, &cli, xai), ProbeLogin::ApiKey);
+        assert_eq!(probe_login(grok, &cli, blank), ProbeLogin::Cli);
+        // Codex reads no key variable on its own, so the same env leaves it on its login.
+        let codex_cli = profile("codex-app-server", ProviderDriverKind::CodexAppServer);
+        assert_eq!(probe_login(codex, &codex_cli, xai), ProbeLogin::Cli);
     }
 }

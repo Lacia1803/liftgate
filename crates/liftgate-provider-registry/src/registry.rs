@@ -244,6 +244,20 @@ impl ProviderRegistry {
         self.read_guard().config.clone()
     }
 
+    /// Every profile (in `providers.json` order) with its effective proxy, read under one lock
+    /// so a concurrent edit cannot pair one profile's settings with another's. No credentials
+    /// are resolved.
+    #[must_use]
+    pub fn profiles_with_effective_proxy(&self) -> Vec<(ProviderProfileConfig, Option<ProxyUrl>)> {
+        let guard = self.read_guard();
+        guard
+            .config
+            .providers
+            .iter()
+            .map(|profile| (profile.clone(), guard.effective_proxy(profile)))
+            .collect()
+    }
+
     #[must_use]
     pub fn active_provider(&self) -> ProviderId {
         self.read_guard().config.active_provider.clone()

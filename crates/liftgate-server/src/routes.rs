@@ -5111,6 +5111,10 @@ async fn handle_get_quota<B: AcpBackend>(
     if let Err(err) = check_auth_with_query(&headers, &uri, state.config.api_key.as_deref()) {
         return err.into_openai_response();
     }
+    // Every read may start provider CLIs, so a cross-origin page must not trigger one.
+    if !provider_mutation_origin_ok(&headers, state.config.api_key.is_some()) {
+        return forbidden_origin_response();
+    }
     let only = match query_param(&uri, "provider") {
         None => None,
         Some(raw) => match liftgate_types::provider::ProviderId::try_new(raw) {
@@ -5898,7 +5902,7 @@ fn provider_mutation_origin_ok(headers: &HeaderMap, api_key_configured: bool) ->
 fn forbidden_origin_response() -> Response {
     (
         StatusCode::FORBIDDEN,
-        Json(json!({ "error": { "type": "permission_error", "code": "cross_origin_rejected", "message": "provider changes must come from the dashboard origin" } })),
+        Json(json!({ "error": { "type": "permission_error", "code": "cross_origin_rejected", "message": "this request must come from the dashboard origin" } })),
     )
         .into_response()
 }

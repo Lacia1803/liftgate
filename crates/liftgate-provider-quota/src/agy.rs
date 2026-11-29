@@ -6,7 +6,10 @@ use liftgate_types::quota::{
 };
 use serde::Deserialize;
 
-use crate::{error::QuotaError, rfc3339};
+use crate::{
+    error::{JsonFault, QuotaError},
+    rfc3339,
+};
 
 /// Arguments that run the `/usage` slash command headlessly.
 pub const AGY_USAGE_ARGS: [&str; 4] = ["-p", "/usage", "--output-format", "json"];
@@ -15,10 +18,6 @@ pub const AGY_USAGE_ARGS: [&str; 4] = ["-p", "/usage", "--output-format", "json"
 struct UsageEnvelope {
     #[serde(default)]
     status: Option<String>,
-    #[serde(default)]
-    error: Option<String>,
-    #[serde(default)]
-    response: Option<String>,
     #[serde(default)]
     command: Option<UsageCommand>,
 }
@@ -66,7 +65,8 @@ struct UsageBucket {
 }
 
 /// Parses `agy /usage` JSON. The result object may follow log lines, so every line that starts
-/// a JSON object is tried, last first.
+/// a JSON object is tried, last first. A non-success verdict keeps only its status token: the
+/// CLI's own wording can carry account details.
 pub fn parse_agy_usage(stdout: &str) -> Result<QuotaSnapshot, QuotaError> {
     let trimmed = stdout.trim();
     let candidates = std::iter::once(trimmed).chain(
@@ -76,7 +76,7 @@ pub fn parse_agy_usage(stdout: &str) -> Result<QuotaSnapshot, QuotaError> {
             .map(str::trim)
             .filter(|l| l.starts_with('{')),
     );
-    let mut reported: Option<String> = None;
+    let mut reported: Option<QuotaError> = None;
     let mut last_decode: Option<serde_json::Error> = None;
     for candidate in candidates {
         let envelope = match serde_json::from_str::<UsageEnvelope>(candidate) {
@@ -89,24 +89,20 @@ pub fn parse_agy_usage(stdout: &str) -> Result<QuotaSnapshot, QuotaError> {
         if let Some(data) = envelope.command.and_then(|c| c.data) {
             return Ok(snapshot_from(data));
         }
-        if envelope
+        if let Some(status) = envelope
             .status
             .as_deref()
-            .is_some_and(|s| !s.eq_ignore_ascii_case("success"))
+            .filter(|s| !s.eq_ignore_ascii_case("success"))
         {
-            reported = envelope
-                .error
-                .or(envelope.response)
-                .filter(|m| !m.trim().is_empty())
-                .or(reported);
+            reported = reported.or_else(|| Some(QuotaError::reported("`agy /usage`", status)));
         }
     }
-    if let Some(message) = reported {
-        return Err(QuotaError::upstream(&message));
+    if let Some(err) = reported {
+        return Err(err);
     }
     Err(QuotaError::Malformed {
         what: "`agy /usage` printed no quota groups",
-        source: last_decode,
+        fault: last_decode.as_ref().map(JsonFault::of),
     })
 }
 
@@ -226,8 +222,12 @@ mod tests {
 
     #[test]
     fn reports_cli_errors_and_missing_data() {
-        let err = parse_agy_usage(r#"{"status":"ERROR","error":"Please sign in"}"#).unwrap_err();
-        assert_eq!(err.to_failure().message, "Please sign in");
+        let err =
+            parse_agy_usage(r#"{"status":"ERROR","error":"Please sign in as a@b.c"}"#).unwrap_err();
+        assert_eq!(
+            err.to_failure().message,
+            "`agy /usage` reported status ERROR"
+        );
         assert_eq!(err.kind(), QuotaFailureKind::Upstream);
         let err = parse_agy_usage(r#"{"status":"SUCCESS","response":"ok"}"#).unwrap_err();
         assert_eq!(err.kind(), QuotaFailureKind::Malformed);

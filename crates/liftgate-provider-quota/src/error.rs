@@ -1,14 +1,21 @@
 //! [`QuotaError`]: typed quota-read failures, mapped onto stable dashboard-safe kinds.
+//!
+//! No variant keeps text a CLI or its backend produced (stderr, JSON-RPC error messages, JSON
+//! values): such text can carry tokens, proxy credentials or account ids, and neither the API
+//! nor the log may repeat it. Variants keep only what the gateway itself knows: the program,
+//! the exit status, the JSON-RPC method and code, and where decoding stopped.
 
+use std::fmt;
 use std::io;
 use std::time::Duration;
 
-use liftgate_provider_stateful::{job::ProcessGroupError, stdio_rpc::StatefulRpcError};
+use liftgate_provider_stateful::job::ProcessGroupError;
 use liftgate_types::quota::{QuotaFailure, QuotaFailureKind};
+use serde_json::error::Category;
 use thiserror::Error;
 
-/// Longest provider-supplied text kept in a failure message.
-const MAX_DETAIL_CHARS: usize = 400;
+/// Longest status token kept from a CLI's own verdict (`agy` `status`).
+const MAX_STATUS_CHARS: usize = 32;
 
 /// Why reading a provider's plan quota failed.
 #[derive(Debug, Error)]
@@ -35,16 +42,20 @@ pub enum QuotaError {
     #[error("quota output exceeded {limit} bytes")]
     OutputTooLarge { limit: usize },
 
-    #[error("`{program}` exited with status {code:?}")]
-    Exit {
-        program: String,
-        code: Option<i32>,
-        /// Trimmed, bounded stderr (or stdout) of the CLI.
-        detail: String,
-    },
+    #[error("`{program}` exited with status {code}")]
+    Exit { program: String, code: i32 },
 
-    #[error("quota RPC session failed")]
-    Rpc(#[source] StatefulRpcError),
+    #[error("`{program}` was terminated by a signal")]
+    Killed { program: String },
+
+    #[error("the provider CLI exited before answering")]
+    ChannelClosed,
+
+    #[error("`{method}` failed with JSON-RPC error {code}")]
+    Rpc { method: &'static str, code: i64 },
+
+    #[error("this CLI version has no `{method}` method")]
+    MethodNotFound { method: &'static str },
 
     #[error("the provider CLI is not signed in")]
     SignedOut,
@@ -52,31 +63,76 @@ pub enum QuotaError {
     #[error("{reason}")]
     Unsupported { reason: &'static str },
 
-    #[error("the provider reported an error")]
-    Upstream {
-        /// Bounded provider wording.
-        message: String,
+    #[error("{what} reported status {status}")]
+    Reported {
+        what: &'static str,
+        /// The CLI's status token when it is one (`[A-Za-z0-9_-]`), `UNKNOWN` otherwise.
+        status: String,
     },
 
     #[error("unexpected quota response: {what}")]
     Malformed {
         what: &'static str,
         #[source]
-        source: Option<serde_json::Error>,
+        fault: Option<JsonFault>,
     },
+
+    #[error("the quota read stopped before it finished")]
+    Stopped,
 }
 
+/// Where a CLI answer stopped decoding: the class and position only, never the offending value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct JsonFault {
+    pub category: Category,
+    pub line: usize,
+    pub column: usize,
+}
+
+impl JsonFault {
+    pub(crate) fn of(err: &serde_json::Error) -> Self {
+        Self {
+            category: err.classify(),
+            line: err.line(),
+            column: err.column(),
+        }
+    }
+}
+
+impl fmt::Display for JsonFault {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let class = match self.category {
+            Category::Io => "read error",
+            Category::Syntax => "syntax error",
+            Category::Data => "unexpected value",
+            Category::Eof => "truncated answer",
+        };
+        write!(f, "{class} at line {}, column {}", self.line, self.column)
+    }
+}
+
+impl std::error::Error for JsonFault {}
+
 impl QuotaError {
-    pub(crate) fn malformed(what: &'static str, source: serde_json::Error) -> Self {
+    pub(crate) fn malformed(what: &'static str, err: &serde_json::Error) -> Self {
         Self::Malformed {
             what,
-            source: Some(source),
+            fault: Some(JsonFault::of(err)),
         }
     }
 
-    pub(crate) fn upstream(message: &str) -> Self {
-        Self::Upstream {
-            message: bounded(message),
+    /// A CLI's own non-success verdict. Only a bare status token is kept; anything else
+    /// (free text that could carry account data) becomes `UNKNOWN`.
+    pub(crate) fn reported(what: &'static str, status: &str) -> Self {
+        let status = status.trim();
+        let is_token = !status.is_empty()
+            && status.len() <= MAX_STATUS_CHARS
+            && status
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'));
+        Self::Reported {
+            what,
+            status: if is_token { status } else { "UNKNOWN" }.to_owned(),
         }
     }
 
@@ -88,60 +144,43 @@ impl QuotaError {
                 QuotaFailureKind::NotInstalled
             }
             Self::SignedOut => QuotaFailureKind::SignedOut,
-            Self::Unsupported { .. } => QuotaFailureKind::Unsupported,
-            Self::Timeout { .. } | Self::Rpc(StatefulRpcError::Timeout { .. }) => {
-                QuotaFailureKind::Timeout
-            }
-            Self::Malformed { .. }
-            | Self::OutputTooLarge { .. }
-            | Self::Rpc(StatefulRpcError::Json(_)) => QuotaFailureKind::Malformed,
+            Self::Unsupported { .. } | Self::MethodNotFound { .. } => QuotaFailureKind::Unsupported,
+            Self::Timeout { .. } => QuotaFailureKind::Timeout,
+            Self::Malformed { .. } | Self::OutputTooLarge { .. } => QuotaFailureKind::Malformed,
             Self::Spawn { .. }
             | Self::ProcessGroup(_)
             | Self::PipeUnavailable { .. }
             | Self::Io(_)
             | Self::Exit { .. }
-            | Self::Upstream { .. }
-            | Self::Rpc(
-                StatefulRpcError::Spawn { .. }
-                | StatefulRpcError::ProcessGroup(_)
-                | StatefulRpcError::ChannelClosed
-                | StatefulRpcError::RateLimited { .. }
-                | StatefulRpcError::Rpc { .. },
-            ) => QuotaFailureKind::Upstream,
+            | Self::Killed { .. }
+            | Self::ChannelClosed
+            | Self::Rpc { .. }
+            | Self::Reported { .. }
+            | Self::Stopped => QuotaFailureKind::Upstream,
         }
     }
 
-    /// Dashboard-safe summary: a stable kind plus an actionable message. Provider wording is
-    /// kept (it tells the user what to do); internal causes stay in the log.
+    /// Dashboard-safe summary: a stable kind plus an actionable message built only from what
+    /// the gateway knows (see the module docs).
     #[must_use]
     pub fn to_failure(&self) -> QuotaFailure {
         let message = match self {
-            Self::Upstream { message } => message.clone(),
-            Self::Rpc(StatefulRpcError::ChannelClosed) => {
-                "the provider CLI exited before answering".to_owned()
-            }
-            Self::Exit { detail, code, .. } if !detail.is_empty() => match code {
-                Some(code) => format!("exit status {code}: {detail}"),
-                None => format!("terminated by a signal: {detail}"),
-            },
-            Self::Spawn { program, .. } if self.kind() == QuotaFailureKind::NotInstalled => {
+            Self::Spawn { program, source } if source.kind() == io::ErrorKind::NotFound => {
                 format!("`{program}` is not installed or not on PATH")
             }
+            Self::Spawn { program, source } => {
+                format!("failed to start `{program}`: {}", source.kind())
+            }
+            Self::Malformed {
+                what,
+                fault: Some(fault),
+            } => format!("unexpected quota response: {what} ({fault})"),
             other => other.to_string(),
         };
         QuotaFailure {
             kind: self.kind(),
             message,
         }
-    }
-}
-
-/// Trims provider text and caps it at [`MAX_DETAIL_CHARS`] characters.
-pub(crate) fn bounded(text: &str) -> String {
-    let trimmed = text.trim();
-    match trimmed.char_indices().nth(MAX_DETAIL_CHARS) {
-        Some((cut, _)) => format!("{}…", trimmed.get(..cut).unwrap_or(trimmed)),
-        None => trimmed.to_owned(),
     }
 }
 
@@ -163,10 +202,27 @@ mod tests {
     }
 
     #[test]
-    fn provider_text_is_bounded_on_a_char_boundary() {
-        let long = "é".repeat(MAX_DETAIL_CHARS + 10);
-        let out = bounded(&long);
-        assert_eq!(out.chars().count(), MAX_DETAIL_CHARS + 1);
-        assert!(out.ends_with('…'));
+    fn only_bare_status_tokens_are_kept() {
+        let err = QuotaError::reported("`agy /usage`", "ERROR");
+        assert_eq!(
+            err.to_failure().message,
+            "`agy /usage` reported status ERROR"
+        );
+        let err = QuotaError::reported("`agy /usage`", "token sk-1 expired for a@b.c");
+        assert_eq!(
+            err.to_failure().message,
+            "`agy /usage` reported status UNKNOWN"
+        );
+    }
+
+    #[test]
+    fn decode_faults_keep_the_position_not_the_value() {
+        let Err(source) = serde_json::from_str::<u32>(r#""secret@example.com""#) else {
+            panic!("a string is not a u32");
+        };
+        let failure = QuotaError::malformed("`account/read` result", &source).to_failure();
+        assert_eq!(failure.kind, QuotaFailureKind::Malformed);
+        assert!(!failure.message.contains("secret"), "{}", failure.message);
+        assert!(failure.message.contains("line 1"), "{}", failure.message);
     }
 }

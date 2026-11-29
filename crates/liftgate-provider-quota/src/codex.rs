@@ -87,7 +87,7 @@ struct ResetCredits {
 /// Checks that the CLI is signed in with a ChatGPT plan; returns the plan tier.
 pub fn parse_codex_account(result: Value) -> Result<Option<String>, QuotaError> {
     let parsed: AccountResponse = serde_json::from_value(result)
-        .map_err(|e| QuotaError::malformed("`account/read` result", e))?;
+        .map_err(|e| QuotaError::malformed("`account/read` result", &e))?;
     match parsed.account {
         None if parsed.requires_openai_auth => Err(QuotaError::SignedOut),
         None => Err(QuotaError::Unsupported {
@@ -108,7 +108,7 @@ pub fn parse_codex_rate_limits(
     plan: Option<String>,
 ) -> Result<QuotaSnapshot, QuotaError> {
     let parsed: RateLimitsResponse = serde_json::from_value(result)
-        .map_err(|e| QuotaError::malformed("`account/rateLimits/read` result", e))?;
+        .map_err(|e| QuotaError::malformed("`account/rateLimits/read` result", &e))?;
     let snapshots: Vec<(String, RateLimitSnapshot)> = match parsed.rate_limits_by_limit_id {
         Some(by_id) if !by_id.is_empty() => by_id.into_iter().collect(),
         _ => parsed

@@ -156,6 +156,7 @@ const zh = {
       unknown: "读取失败",
     },
     requestFailed: "请求失败",
+    stale: "刷新失败",
   },
 };
 
@@ -317,6 +318,7 @@ const en: UsageMessages = {
       unknown: "Could not read",
     },
     requestFailed: "Request failed",
+    stale: "Refresh failed",
   },
 };
 

@@ -3737,4 +3737,41 @@ echo '{"status":"SUCCESS","command":{"data":{"groups":[{"name":"Gemini Models","
 
     let (status, _) = get("/api/telemetry/quota?provider=bad%20id").await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Browser requests must come from the dashboard origin, for plain reads and refreshes.
+    let with_origin = |uri: &'static str, origin: &'static str| {
+        let router = router.clone();
+        async move {
+            router
+                .oneshot(
+                    Request::builder()
+                        .uri(uri)
+                        .header("host", "127.0.0.1:8787")
+                        .header("origin", origin)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+                .status()
+        }
+    };
+    for uri in [
+        "/api/telemetry/quota",
+        "/api/telemetry/quota?provider=grok-acp&refresh=1",
+    ] {
+        assert_eq!(
+            with_origin(uri, "https://evil.example").await,
+            StatusCode::FORBIDDEN,
+            "{uri}"
+        );
+    }
+    assert_eq!(
+        with_origin(
+            "/api/telemetry/quota?provider=grok-acp",
+            "http://127.0.0.1:8787"
+        )
+        .await,
+        StatusCode::OK
+    );
 }

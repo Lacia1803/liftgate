@@ -4,11 +4,15 @@ use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
 use std::future::Future;
 use std::hash::{Hash, Hasher};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use liftgate_types::quota::{QuotaFailure, QuotaFailureKind, QuotaSnapshot};
+use tokio::sync::watch;
 use tokio::time::Instant;
+use tokio_util::sync::{CancellationToken, DropGuard};
+use tokio_util::task::TaskTracker;
 
 use crate::{
     error::QuotaError,
@@ -67,61 +71,88 @@ pub struct QuotaReading {
 }
 
 struct Entry {
-    /// Hash of the driver and probe that produced the answer; a changed profile misses.
+    /// Hash of the source and probe that produced the answer; a changed profile misses.
     fingerprint: u64,
     fetched_at: Instant,
     reading: QuotaReading,
 }
 
-type Slot = Arc<tokio::sync::Mutex<Option<Entry>>>;
+/// A read in progress, shared by every caller that asks for the same fingerprint meanwhile.
+struct Inflight {
+    id: u64,
+    fingerprint: u64,
+    done: watch::Receiver<Option<QuotaReading>>,
+}
 
-/// Per-provider cache; concurrent readers of one provider share a single in-flight read.
 #[derive(Default)]
+struct Slot {
+    entry: Option<Entry>,
+    inflight: Option<Inflight>,
+}
+
+/// Per-provider slots. A plain mutex: it is never held across an `.await`.
+type Slots = Arc<Mutex<HashMap<String, Slot>>>;
+
+fn lock(slots: &Slots) -> MutexGuard<'_, HashMap<String, Slot>> {
+    slots.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Per-provider cache; concurrent readers of one provider share a single read.
+///
+/// Reads run on the cache's own tasks rather than the caller's, so a caller that goes away (a
+/// closed tab, a dropped request) neither kills the CLI halfway nor lets the next caller start a
+/// second one. Each read is bounded by its probe deadline, and dropping the cache stops them all.
 pub struct QuotaCache {
     config: QuotaCacheConfig,
-    slots: Mutex<HashMap<String, Slot>>,
+    slots: Slots,
+    next_read: AtomicU64,
+    reads: TaskTracker,
+    stop: CancellationToken,
+    _stop_on_drop: DropGuard,
+}
+
+impl Default for QuotaCache {
+    fn default() -> Self {
+        Self::new(QuotaCacheConfig::default())
+    }
 }
 
 impl QuotaCache {
     #[must_use]
     pub fn new(config: QuotaCacheConfig) -> Self {
+        let stop = CancellationToken::new();
         Self {
             config,
-            slots: Mutex::new(HashMap::new()),
+            slots: Slots::default(),
+            next_read: AtomicU64::new(0),
+            reads: TaskTracker::new(),
+            _stop_on_drop: stop.clone().drop_guard(),
+            stop,
         }
     }
 
-    fn slot(&self, provider_id: &str) -> Slot {
-        let mut slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(slot) = slots.get(provider_id) {
-            return Arc::clone(slot);
-        }
-        let slot = Slot::default();
-        slots.insert(provider_id.to_owned(), Arc::clone(&slot));
-        slot
-    }
-
-    /// Drops entries of providers `keep` rejects (removed from `providers.json`).
+    /// Drops entries of providers `keep` rejects (removed from `providers.json`). A read still
+    /// running for one of them answers its callers but is not stored.
     pub fn retain(&self, keep: impl Fn(&str) -> bool) {
-        self.slots
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .retain(|provider_id, _| keep(provider_id));
+        lock(&self.slots).retain(|provider_id, _| keep(provider_id));
     }
 
     /// Reads `provider_id`'s quota through `source`, serving a fresh cached answer while the
-    /// source and probe are unchanged. `force` skips the TTL (down to `min_refresh`), and a
-    /// read that finished while this caller waited for the slot is reused, not repeated.
-    pub async fn read<S: QuotaSource + Hash + Sync>(
+    /// source and probe are unchanged. `force` skips the TTL (down to `min_refresh`); a caller
+    /// arriving while a read runs joins it instead of starting another.
+    pub async fn read<S>(
         &self,
         provider_id: &str,
-        source: &S,
-        probe: &QuotaProbe,
+        source: S,
+        probe: QuotaProbe,
         force: bool,
-    ) -> QuotaReading {
-        let fingerprint = fingerprint(source, probe);
-        self.read_with(provider_id, fingerprint, force, || {
-            read_quota(source, probe)
+    ) -> QuotaReading
+    where
+        S: QuotaSource + Hash + Send + Sync + 'static,
+    {
+        let fingerprint = fingerprint(&source, &probe);
+        self.read_with(provider_id, fingerprint, force, move || async move {
+            read_quota(&source, &probe).await
         })
         .await
     }
@@ -135,46 +166,140 @@ impl QuotaCache {
     ) -> QuotaReading
     where
         F: FnOnce() -> Fut,
-        Fut: Future<Output = Result<QuotaSnapshot, QuotaError>>,
+        Fut: Future<Output = Result<QuotaSnapshot, QuotaError>> + Send + 'static,
     {
-        let requested_at = Instant::now();
-        let slot = self.slot(provider_id);
-        let mut entry = slot.lock().await;
-        if let Some(existing) = entry.as_ref().filter(|e| e.fingerprint == fingerprint) {
-            let ttl = match &existing.reading.outcome {
-                Err(failure) if is_transient(failure.kind) => self.config.error_ttl,
-                Ok(_) | Err(_) => self.config.ttl,
-            };
-            let just_read = existing.fetched_at >= requested_at;
-            let age = existing.fetched_at.elapsed();
-            let fresh = if force {
-                age < self.config.min_refresh
-            } else {
-                age < ttl
-            };
-            if just_read || fresh {
-                return QuotaReading {
-                    cached: !just_read,
-                    ..existing.reading.clone()
-                };
+        let mut done = {
+            let mut slots = lock(&self.slots);
+            let slot = slots.entry(provider_id.to_owned()).or_default();
+            if let Some(reading) = self.fresh(slot, fingerprint, force) {
+                return reading;
             }
-        }
-
-        let outcome = fetch().await.map_err(|err| {
-            tracing::warn!(provider = provider_id, error = ?err, "provider quota read failed");
-            err.to_failure()
-        });
-        let reading = QuotaReading {
-            outcome,
+            match &slot.inflight {
+                Some(inflight) if inflight.fingerprint == fingerprint => inflight.done.clone(),
+                Some(_) | None => self.start(slot, provider_id, fingerprint, fetch()),
+            }
+        };
+        // Cancel-safe: a caller dropped here leaves the read running for the next one.
+        let finished = done
+            .wait_for(Option::is_some)
+            .await
+            .ok()
+            .and_then(|value| (*value).clone());
+        finished.unwrap_or_else(|| QuotaReading {
+            outcome: Err(QuotaError::Stopped.to_failure()),
             fetched_at_unix_ms: unix_now_ms(),
             cached: false,
+        })
+    }
+
+    fn fresh(&self, slot: &Slot, fingerprint: u64, force: bool) -> Option<QuotaReading> {
+        let entry = slot
+            .entry
+            .as_ref()
+            .filter(|e| e.fingerprint == fingerprint)?;
+        let max_age = if force {
+            self.config.min_refresh
+        } else {
+            match &entry.reading.outcome {
+                Err(failure) if is_transient(failure.kind) => self.config.error_ttl,
+                Ok(_) | Err(_) => self.config.ttl,
+            }
         };
-        *entry = Some(Entry {
+        (entry.fetched_at.elapsed() < max_age).then(|| QuotaReading {
+            cached: true,
+            ..entry.reading.clone()
+        })
+    }
+
+    /// Starts a read on the cache's own task and marks it in flight on `slot`.
+    fn start<Fut>(
+        &self,
+        slot: &mut Slot,
+        provider_id: &str,
+        fingerprint: u64,
+        fetch: Fut,
+    ) -> watch::Receiver<Option<QuotaReading>>
+    where
+        Fut: Future<Output = Result<QuotaSnapshot, QuotaError>> + Send + 'static,
+    {
+        let id = self.next_read.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = watch::channel(None);
+        slot.inflight = Some(Inflight {
+            id,
             fingerprint,
-            fetched_at: Instant::now(),
-            reading: reading.clone(),
+            done: rx.clone(),
         });
-        reading
+        let finish = Finish {
+            slots: Arc::clone(&self.slots),
+            provider_id: provider_id.to_owned(),
+            id,
+            fingerprint,
+        };
+        let stop = self.stop.clone();
+        self.reads.spawn(async move {
+            let outcome = tokio::select! {
+                biased;
+                // The cache is gone (gateway shutdown): dropping `fetch` kills the CLI, and
+                // `finish` clears the slot.
+                () = stop.cancelled() => return,
+                outcome = fetch => outcome,
+            };
+            let outcome = outcome.map_err(|err| {
+                let failure = err.to_failure();
+                tracing::warn!(
+                    provider = %finish.provider_id,
+                    kind = ?failure.kind,
+                    error = ?err,
+                    "provider quota read failed"
+                );
+                failure
+            });
+            let reading = QuotaReading {
+                outcome,
+                fetched_at_unix_ms: unix_now_ms(),
+                cached: false,
+            };
+            // Stored before callers wake, so one that refreshes right away finds it.
+            finish.store(&reading);
+            tx.send_replace(Some(reading));
+        });
+        rx
+    }
+}
+
+/// Owned by a read task: stores its answer, and clears the in-flight mark however the task
+/// ends (finished, cancelled or panicked), so a dead read never blocks its provider.
+struct Finish {
+    slots: Slots,
+    provider_id: String,
+    id: u64,
+    fingerprint: u64,
+}
+
+impl Finish {
+    fn store(&self, reading: &QuotaReading) {
+        let mut slots = lock(&self.slots);
+        if let Some(slot) = slots.get_mut(&self.provider_id)
+            && slot.inflight.as_ref().is_some_and(|f| f.id == self.id)
+        {
+            slot.inflight = None;
+            slot.entry = Some(Entry {
+                fingerprint: self.fingerprint,
+                fetched_at: Instant::now(),
+                reading: reading.clone(),
+            });
+        }
+    }
+}
+
+impl Drop for Finish {
+    fn drop(&mut self) {
+        let mut slots = lock(&self.slots);
+        if let Some(slot) = slots.get_mut(&self.provider_id)
+            && slot.inflight.as_ref().is_some_and(|f| f.id == self.id)
+        {
+            slot.inflight = None;
+        }
     }
 }
 
@@ -193,7 +318,7 @@ fn unix_now_ms() -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
 
     use super::*;
 
@@ -212,39 +337,53 @@ mod tests {
             .and_then(|s| s.plan.as_deref())
     }
 
+    /// A fetch that counts its calls, optionally taking `delay` to answer.
+    fn counting(
+        calls: &Arc<AtomicUsize>,
+        delay: Duration,
+    ) -> impl FnOnce() -> std::pin::Pin<
+        Box<dyn Future<Output = Result<QuotaSnapshot, QuotaError>> + Send>,
+    > + use<> {
+        let calls = Arc::clone(calls);
+        move || {
+            Box::pin(async move {
+                let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
+                tokio::time::sleep(delay).await;
+                Ok(snapshot(n))
+            })
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn ttl_force_fingerprint_and_error_ttls() {
         let cache = QuotaCache::default();
-        let calls = AtomicUsize::new(0);
-        let fetch = || async {
-            let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
-            Ok(snapshot(n))
-        };
+        let calls = Arc::new(AtomicUsize::new(0));
+        let fetch = || counting(&calls, Duration::ZERO);
 
-        assert!(!cache.read_with("agy", 1, false, fetch).await.cached);
+        assert!(!cache.read_with("agy", 1, false, fetch()).await.cached);
         tokio::time::advance(Duration::from_secs(30)).await;
-        let second = cache.read_with("agy", 1, false, fetch).await;
+        let second = cache.read_with("agy", 1, false, fetch()).await;
         assert!(second.cached);
         assert_eq!(plan(&second), Some("1"));
 
         tokio::time::advance(Duration::from_millis(1)).await;
         assert_eq!(
-            plan(&cache.read_with("agy", 1, true, fetch).await),
+            plan(&cache.read_with("agy", 1, true, fetch()).await),
             Some("2")
         );
         // Forced refreshes are throttled to one read per `min_refresh`.
         tokio::time::advance(Duration::from_secs(1)).await;
-        let throttled = cache.read_with("agy", 1, true, fetch).await;
+        let throttled = cache.read_with("agy", 1, true, fetch()).await;
         assert!(throttled.cached);
         assert_eq!(plan(&throttled), Some("2"));
         // A reconfigured provider (new fingerprint) is read again right away.
         assert_eq!(
-            plan(&cache.read_with("agy", 2, false, fetch).await),
+            plan(&cache.read_with("agy", 2, false, fetch()).await),
             Some("3")
         );
         tokio::time::advance(Duration::from_secs(61)).await;
         assert_eq!(
-            plan(&cache.read_with("agy", 2, false, fetch).await),
+            plan(&cache.read_with("agy", 2, false, fetch()).await),
             Some("4")
         );
 
@@ -262,11 +401,11 @@ mod tests {
                 .is_err()
         );
         tokio::time::advance(Duration::from_secs(10)).await;
-        assert!(cache.read_with("codex", 1, false, fetch).await.cached);
+        assert!(cache.read_with("codex", 1, false, fetch()).await.cached);
         tokio::time::advance(Duration::from_secs(6)).await;
         assert!(
             cache
-                .read_with("codex", 1, false, fetch)
+                .read_with("codex", 1, false, fetch())
                 .await
                 .outcome
                 .is_ok()
@@ -284,7 +423,7 @@ mod tests {
         tokio::time::advance(Duration::from_secs(30)).await;
         assert!(
             cache
-                .read_with("grok", 1, false, fetch)
+                .read_with("grok", 1, false, fetch())
                 .await
                 .outcome
                 .is_err()
@@ -297,16 +436,9 @@ mod tests {
         let calls = Arc::new(AtomicUsize::new(0));
         let mut readers = tokio::task::JoinSet::new();
         for _ in 0..8 {
-            let (cache, calls) = (Arc::clone(&cache), Arc::clone(&calls));
-            readers.spawn(async move {
-                cache
-                    .read_with("grok", 7, true, || async {
-                        calls.fetch_add(1, Ordering::SeqCst);
-                        tokio::time::sleep(Duration::from_secs(1)).await;
-                        Ok(snapshot(0))
-                    })
-                    .await
-            });
+            let cache = Arc::clone(&cache);
+            let fetch = counting(&calls, Duration::from_secs(1));
+            readers.spawn(async move { cache.read_with("grok", 7, true, fetch).await });
         }
         while let Some(done) = readers.join_next().await {
             assert!(done.unwrap().outcome.is_ok());
@@ -314,12 +446,74 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn a_dropped_caller_neither_kills_nor_repeats_the_read() {
+        let cache = Arc::new(QuotaCache::default());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let first = {
+            let (cache, fetch) = (
+                Arc::clone(&cache),
+                counting(&calls, Duration::from_secs(10)),
+            );
+            tokio::spawn(async move { cache.read_with("agy", 1, true, fetch).await })
+        };
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        first.abort();
+        assert!(first.await.is_err_and(|e| e.is_cancelled()));
+
+        // A forced read right after joins the running read instead of spawning another CLI.
+        let joined = cache
+            .read_with("agy", 1, true, counting(&calls, Duration::ZERO))
+            .await;
+        assert_eq!(plan(&joined), Some("1"));
+        assert!(!joined.cached);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        // Its answer is cached for the next caller too.
+        let next = cache
+            .read_with("agy", 1, false, counting(&calls, Duration::ZERO))
+            .await;
+        assert!(next.cached);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    /// Sets its flag when dropped, i.e. when the read holding it is cancelled.
+    struct DropFlag(Arc<AtomicBool>);
+
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dropping_the_cache_stops_running_reads() {
+        let cache = QuotaCache::default();
+        let dropped = Arc::new(AtomicBool::new(false));
+        let flag = DropFlag(Arc::clone(&dropped));
+        let reader = cache.read_with("agy", 1, false, move || async move {
+            let _flag = flag;
+            std::future::pending::<Result<QuotaSnapshot, QuotaError>>().await
+        });
+        // Start the read, then give up on it and drop the cache.
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), reader)
+                .await
+                .is_err()
+        );
+        let reads = cache.reads.clone();
+        drop(cache);
+        reads.close();
+        reads.wait().await;
+        assert!(dropped.load(Ordering::SeqCst));
+    }
+
     #[test]
     fn retain_drops_removed_providers() {
         let cache = QuotaCache::default();
-        drop(cache.slot("a"));
-        drop(cache.slot("b"));
+        for id in ["a", "b"] {
+            lock(&cache.slots).insert(id.to_owned(), Slot::default());
+        }
         cache.retain(|k| k == "a");
-        assert_eq!(cache.slots.lock().unwrap().len(), 1);
+        assert_eq!(lock(&cache.slots).len(), 1);
     }
 }

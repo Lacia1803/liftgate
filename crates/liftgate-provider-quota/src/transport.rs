@@ -1,59 +1,40 @@
 //! Supervised child processes for quota reads: a bounded one-shot command and a short-lived
-//! JSON-RPC session. Both run in their own process group and die with it.
+//! JSON-RPC session. Both run in their own process group and die with it, stderr goes to null
+//! (the read never keeps what a CLI writes there), and stdout is capped in total.
 
-use std::process::Stdio;
+use std::io;
+use std::pin::Pin;
+use std::process::{ExitStatus, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::{Context, Poll, ready};
+use std::time::Duration;
 
 use liftgate_provider_stateful::{
     job::{ProcessGroupGuard, configure_command_group},
-    stdio_rpc::{StatefulRpcError, StdioRpcPeer, StdioSpawnConfig},
+    stdio_rpc::{StatefulRpcError, StdioRpcPeer},
 };
 use serde::de::DeserializeOwned;
 use serde_json::Value;
-use tokio::io::{AsyncRead, AsyncReadExt};
-use tokio::process::Command;
+use tokio::io::{AsyncRead, AsyncReadExt, ReadBuf};
+use tokio::process::{Child, Command};
 use tokio::time::{Instant, timeout_at};
 
 use crate::{
-    error::{QuotaError, bounded},
+    error::{JsonFault, QuotaError},
     probe::QuotaProbe,
 };
 
-const MAX_STDERR_BYTES: usize = 64 * 1024;
+/// JSON-RPC 2.0 "Method not found".
+const METHOD_NOT_FOUND: i64 = -32601;
 
-/// Captured result of a one-shot command.
-pub(crate) struct OneShotOutput {
-    pub stdout: Vec<u8>,
-    stderr: Vec<u8>,
-    pub success: bool,
-    code: Option<i32>,
-}
-
-impl OneShotOutput {
-    pub fn into_exit_error(self, probe: &QuotaProbe) -> QuotaError {
-        let stderr = String::from_utf8_lossy(&self.stderr);
-        let detail = if stderr.trim().is_empty() {
-            String::from_utf8_lossy(&self.stdout).into_owned()
-        } else {
-            stderr.into_owned()
-        };
-        QuotaError::Exit {
-            program: probe.program.display().to_string(),
-            code: self.code,
-            detail: bounded(&detail),
-        }
-    }
-}
-
-fn command(probe: &QuotaProbe) -> Command {
+fn spawn(probe: &QuotaProbe, stdin: Stdio) -> Result<(Child, ProcessGroupGuard), QuotaError> {
     let mut cmd = Command::new(&probe.program);
     cmd.args(&probe.args)
         .current_dir(&probe.cwd)
-        .stdin(Stdio::null())
+        .stdin(stdin)
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_PAGER", "cat")
+        .stderr(Stdio::null())
         // Keeps MSYS shells on Windows from rewriting `/usage` into a path.
         .env("MSYS_NO_PATHCONV", "1");
     for key in &probe.env_remove {
@@ -62,53 +43,58 @@ fn command(probe: &QuotaProbe) -> Command {
     for (key, value) in &probe.env {
         cmd.env(key, value);
     }
+    // Own process group (a Job Object on Windows), `kill_on_drop`, no git prompts or pagers.
     configure_command_group(&mut cmd);
-    cmd
-}
-
-/// Runs a command to completion with bounded stdout/stderr.
-pub(crate) async fn run_one_shot(
-    probe: &QuotaProbe,
-    deadline: Instant,
-) -> Result<OneShotOutput, QuotaError> {
-    let mut child = command(probe).spawn().map_err(|source| QuotaError::Spawn {
+    let child = cmd.spawn().map_err(|source| QuotaError::Spawn {
         program: probe.program.display().to_string(),
         source,
     })?;
     // Dropped on every exit path (including the deadline), killing the whole group.
-    let _group = ProcessGroupGuard::attach(&child)?;
+    let group = ProcessGroupGuard::attach(&child)?;
+    Ok((child, group))
+}
+
+/// What a finished one-shot command left behind.
+pub(crate) struct OneShotOutput {
+    pub stdout: Vec<u8>,
+    pub status: ExitStatus,
+}
+
+impl OneShotOutput {
+    /// The failure of a CLI that exited unsuccessfully without a usable answer.
+    pub fn exit_error(&self, probe: &QuotaProbe) -> QuotaError {
+        let program = probe.program.display().to_string();
+        match self.status.code() {
+            Some(code) => QuotaError::Exit { program, code },
+            None => QuotaError::Killed { program },
+        }
+    }
+}
+
+/// Runs a command to completion, keeping at most `max_output_bytes` of its stdout.
+pub(crate) async fn run_one_shot(
+    probe: &QuotaProbe,
+    deadline: Instant,
+) -> Result<OneShotOutput, QuotaError> {
+    let (mut child, _group) = spawn(probe, Stdio::null())?;
     let stdout = child
         .stdout
         .take()
         .ok_or(QuotaError::PipeUnavailable { stream: "stdout" })?;
-    let stderr = child
-        .stderr
-        .take()
-        .ok_or(QuotaError::PipeUnavailable { stream: "stderr" })?;
-
     let limit = probe.limits.max_output_bytes;
     let io = async {
-        let (out, err) = tokio::try_join!(
-            read_bounded(stdout, limit),
-            read_bounded(stderr, MAX_STDERR_BYTES)
-        )?;
+        // Over the limit there is nothing to wait for: `_group` kills the CLI on return.
+        let stdout = read_bounded(stdout, limit)
+            .await?
+            .ok_or(QuotaError::OutputTooLarge { limit })?;
         let status = child.wait().await.map_err(QuotaError::Io)?;
-        Ok::<_, QuotaError>((out, err, status))
+        Ok(OneShotOutput { stdout, status })
     };
-    let (out, err, status) =
-        timeout_at(deadline, io)
-            .await
-            .map_err(|_| QuotaError::Timeout {
-                after: probe.limits.timeout,
-            })??;
-    let stdout = out.ok_or(QuotaError::OutputTooLarge { limit })?;
-    Ok(OneShotOutput {
-        stdout,
-        // Oversized stderr is only diagnostics: keep what fit.
-        stderr: err.unwrap_or_default(),
-        success: status.success(),
-        code: status.code(),
-    })
+    timeout_at(deadline, io)
+        .await
+        .map_err(|_| QuotaError::Timeout {
+            after: probe.limits.timeout,
+        })?
 }
 
 /// Reads at most `limit` bytes; `None` when the stream had more. Dropping the reader closes
@@ -127,52 +113,101 @@ async fn read_bounded<R: AsyncRead + Unpin>(
     Ok((buf.len() <= limit).then_some(buf))
 }
 
+/// Caps everything read from a CLI's stdout. Past the cap the stream fails, so a CLI that keeps
+/// writing (one huge line, or endless small notifications) cannot make the session buffer or
+/// decode more than the cap.
+struct CappedReader<R> {
+    inner: R,
+    remaining: usize,
+    tripped: Arc<AtomicBool>,
+}
+
+impl<R: AsyncRead + Unpin> AsyncRead for CappedReader<R> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let before = buf.filled().len();
+        ready!(Pin::new(&mut self.inner).poll_read(cx, buf))?;
+        let read = buf.filled().len().saturating_sub(before);
+        match self.remaining.checked_sub(read) {
+            Some(left) => {
+                self.remaining = left;
+                Poll::Ready(Ok(()))
+            }
+            None => {
+                self.tripped.store(true, Ordering::Release);
+                Poll::Ready(Err(io::Error::other("quota output limit exceeded")))
+            }
+        }
+    }
+}
+
 /// A JSON-RPC 2.0 stdio session that lives for one quota read.
 pub(crate) struct RpcSession {
-    /// Owns the child's process group; dropping it kills the CLI.
+    /// Owns the CLI's process-group guard: dropping the session kills the whole group.
     peer: StdioRpcPeer,
+    /// `kill_on_drop`; tokio reaps it after the kill.
+    _child: Child,
+    /// Set once stdout went past the cap.
+    tripped: Arc<AtomicBool>,
+    limit: usize,
     deadline: Instant,
-    timeout: std::time::Duration,
+    timeout: Duration,
 }
 
 impl RpcSession {
     pub fn spawn(probe: &QuotaProbe, deadline: Instant) -> Result<Self, QuotaError> {
-        let mut env = probe.env.clone();
-        env.push(("MSYS_NO_PATHCONV".to_owned(), "1".to_owned()));
-        let peer = StdioRpcPeer::spawn_with_env_removed(
-            &StdioSpawnConfig {
-                program: probe.program.clone(),
-                args: probe.args.clone(),
-                cwd: probe.cwd.clone(),
-                env,
-                max_line_bytes: probe.limits.max_output_bytes,
-            },
-            &probe.env_remove,
-        )
-        .map_err(rpc_error)?;
+        let (mut child, group) = spawn(probe, Stdio::piped())?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or(QuotaError::PipeUnavailable { stream: "stdin" })?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or(QuotaError::PipeUnavailable { stream: "stdout" })?;
+        let limit = probe.limits.max_output_bytes;
+        let tripped = Arc::new(AtomicBool::new(false));
+        let reader = CappedReader {
+            inner: stdout,
+            remaining: limit,
+            tripped: Arc::clone(&tripped),
+        };
         Ok(Self {
-            peer,
+            peer: StdioRpcPeer::from_io(reader, stdin, limit, Some(group)),
+            _child: child,
+            tripped,
+            limit,
             deadline,
             timeout: probe.limits.timeout,
         })
     }
 
     /// Sends a request and awaits its answer, discarding the notifications the CLI sends
-    /// meanwhile so its bounded inbound queue never fills up and stalls the reader.
+    /// meanwhile so the peer's bounded inbound queue never stalls its reader.
     pub async fn request<R: DeserializeOwned>(
         &self,
-        method: &str,
+        method: &'static str,
         params: Value,
     ) -> Result<R, QuotaError> {
         let answer = async {
             let request = self.peer.request::<Value, R>(method, &params);
             tokio::pin!(request);
-            let mut draining = true;
+            let mut reader_open = true;
             loop {
                 tokio::select! {
                     biased;
                     result = &mut request => break result,
-                    inbound = self.peer.next_inbound(), if draining => draining = inbound.is_some(),
+                    inbound = self.peer.next_inbound(), if reader_open => {
+                        reader_open = inbound.is_some();
+                    }
+                    // The reader has stopped and the request was still unanswered when polled
+                    // first above, so nobody is left to answer it.
+                    () = std::future::ready(()), if !reader_open => {
+                        break Err(StatefulRpcError::ChannelClosed);
+                    }
                 }
             }
         };
@@ -181,28 +216,42 @@ impl RpcSession {
             .map_err(|_| QuotaError::Timeout {
                 after: self.timeout,
             })?
-            .map_err(rpc_error)
+            .map_err(|err| self.rpc_error(method, err))
     }
 
-    pub async fn notify(&self, method: &str, params: Value) -> Result<(), QuotaError> {
+    pub async fn notify(&self, method: &'static str, params: Value) -> Result<(), QuotaError> {
         timeout_at(self.deadline, self.peer.notify(method, &params))
             .await
             .map_err(|_| QuotaError::Timeout {
                 after: self.timeout,
             })?
-            .map_err(rpc_error)
+            .map_err(|err| self.rpc_error(method, err))
     }
-}
 
-pub(crate) fn rpc_error(err: StatefulRpcError) -> QuotaError {
-    match err {
-        StatefulRpcError::Spawn { program, source } => QuotaError::Spawn { program, source },
-        StatefulRpcError::Rpc { message, .. } | StatefulRpcError::RateLimited { message, .. } => {
-            QuotaError::upstream(&message)
+    /// Keeps the JSON-RPC method and code, never the CLI's message text.
+    fn rpc_error(&self, method: &'static str, err: StatefulRpcError) -> QuotaError {
+        if self.tripped.load(Ordering::Acquire) {
+            return QuotaError::OutputTooLarge { limit: self.limit };
         }
-        StatefulRpcError::Json(source) => QuotaError::malformed("JSON-RPC result", source),
-        StatefulRpcError::Timeout { .. }
-        | StatefulRpcError::ChannelClosed
-        | StatefulRpcError::ProcessGroup(_) => QuotaError::Rpc(err),
+        match err {
+            StatefulRpcError::Spawn { program, source } => QuotaError::Spawn { program, source },
+            StatefulRpcError::ProcessGroup(source) => QuotaError::ProcessGroup(source),
+            StatefulRpcError::ChannelClosed => QuotaError::ChannelClosed,
+            StatefulRpcError::Json(source) => QuotaError::Malformed {
+                what: method,
+                fault: Some(JsonFault::of(&source)),
+            },
+            StatefulRpcError::Rpc { code, .. } | StatefulRpcError::RateLimited { code, .. }
+                if code == METHOD_NOT_FOUND =>
+            {
+                QuotaError::MethodNotFound { method }
+            }
+            StatefulRpcError::Rpc { code, .. } | StatefulRpcError::RateLimited { code, .. } => {
+                QuotaError::Rpc { method, code }
+            }
+            StatefulRpcError::Timeout { .. } => QuotaError::Timeout {
+                after: self.timeout,
+            },
+        }
     }
 }
