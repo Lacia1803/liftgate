@@ -14,6 +14,9 @@ All notable changes to this project will be documented in this file.
 
 Thanks to @Lacia1803 for the idea and the first implementation, reading Antigravity's `/usage` through its official CLI (#35).
 
+### Fixed
+- On Windows, a `codex` or `grok` installed with npm starts through its `.cmd` shim instead of the extensionless shell script npm puts next to it.
+
 ### Security
 - The same-origin guard of the provider endpoints, now shared by the quota endpoint, also covers browser requests that carry no `Origin`: `Sec-Fetch-Site: cross-site` (no-CORS subresources, cross-site navigations) is rejected, and a keyless gateway refuses browser requests addressed to a DNS name (DNS rebinding). A keyless gateway answers quota only on a loopback or IP-literal host, for every client. On a non-loopback address, a quota request without `Origin` must be `Sec-Fetch-Site: same-origin` or send `X-Liftgate-Client` (the dashboard does), so neither a cross-site `<img src>` nor a page on another port of the same address can start the CLIs. A keyless gateway takes a browser `Origin` only when it is exactly `http://<host>:<port>` (loopback pages on a loopback gateway aside), so an `https://` or port-less origin with the same authority is refused; put a gateway key on a keyless gateway served through a TLS proxy before writing to it from the dashboard. Every response on the quota path, refusals, `405` and `OPTIONS` included, is `Cache-Control: no-store`.
 - Dashboard files are served with `Content-Security-Policy: frame-ancestors 'self'` and `X-Frame-Options: SAMEORIGIN`, so another site cannot frame the dashboard to read quota or click provider changes through it.

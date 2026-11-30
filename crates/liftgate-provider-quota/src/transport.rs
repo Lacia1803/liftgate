@@ -2,7 +2,7 @@
 //! JSON-RPC session. Both run in their own process group and die with it, stderr goes to null
 //! (the read never keeps what a CLI writes there), and stdout is capped in total.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -55,7 +55,7 @@ async fn locate(probe: &QuotaProbe, deadline: Instant) -> Result<PathBuf, QuotaE
     let lookup = tokio::task::spawn_blocking(move || {
         // Held until the search is over, even when its caller gave up.
         let _permit = permit;
-        search.and_then(|search| find_on_path(&name, &search))
+        search.and_then(|search| find_on_path(&name, &search, cfg!(windows)))
     });
     match timeout_at(deadline, lookup).await {
         Ok(Ok(Some(found))) => Ok(found),
@@ -86,22 +86,20 @@ fn child_path(probe: &QuotaProbe) -> Option<OsString> {
     std::env::var_os("PATH")
 }
 
-fn find_on_path(name: &Path, search: &OsString) -> Option<PathBuf> {
+/// The first `name` on `search`. Windows starts only `exe`/`cmd`/`bat` files, which come first: an
+/// npm install puts an extensionless shell script next to its `.cmd` shim.
+fn find_on_path(name: &Path, search: &OsStr, windows: bool) -> Option<PathBuf> {
+    let exts: &[&str] = if windows { &["exe", "cmd", "bat"] } else { &[] };
     std::env::split_paths(search).find_map(|dir| {
-        let full = dir.join(name);
-        if full.is_file() {
-            return Some(full);
-        }
-        if !cfg!(windows) {
-            return None;
-        }
-        ["exe", "cmd", "bat"].into_iter().find_map(|ext| {
-            let mut file = name.as_os_str().to_owned();
-            file.push(".");
-            file.push(ext);
-            let shim = dir.join(file);
-            shim.is_file().then_some(shim)
-        })
+        exts.iter()
+            .map(|ext| {
+                let mut file = name.as_os_str().to_owned();
+                file.push(".");
+                file.push(ext);
+                dir.join(file)
+            })
+            .chain(std::iter::once(dir.join(name)))
+            .find(|path| path.is_file())
     })
 }
 
@@ -339,5 +337,27 @@ impl RpcSession {
                 after: self.timeout,
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_prefers_a_runnable_shim_over_an_npm_shell_script() {
+        let dir = std::env::temp_dir().join(format!("liftgate-quota-shims-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for file in ["codex", "codex.cmd"] {
+            std::fs::write(dir.join(file), "").unwrap();
+        }
+        let search = dir.clone().into_os_string();
+        let codex = Path::new("codex");
+        assert_eq!(
+            find_on_path(codex, &search, true),
+            Some(dir.join("codex.cmd"))
+        );
+        assert_eq!(find_on_path(codex, &search, false), Some(dir.join("codex")));
+        assert_eq!(find_on_path(Path::new("grok"), &search, true), None);
     }
 }

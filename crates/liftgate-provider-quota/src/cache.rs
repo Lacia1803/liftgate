@@ -22,6 +22,9 @@ use crate::{
 const DEFAULT_TTL: Duration = Duration::from_secs(60);
 const DEFAULT_ERROR_TTL: Duration = Duration::from_secs(15);
 const DEFAULT_MIN_REFRESH: Duration = Duration::from_secs(5);
+/// How long past its deadline a caller still waits, so a read ending at that same deadline
+/// answers it (with the last good answer, when it has one) rather than a bare timeout.
+const ANSWER_GRACE: Duration = Duration::from_secs(1);
 const _: () = assert!(
     DEFAULT_MIN_REFRESH.as_secs() < DEFAULT_ERROR_TTL.as_secs()
         && DEFAULT_ERROR_TTL.as_secs() <= DEFAULT_TTL.as_secs(),
@@ -294,7 +297,7 @@ impl QuotaCache {
             // Asked for last, this probe's answer is the one to keep (a profile changed and
             // changed back is not read twice).
             slot.newest = Some(read.id);
-            Answer::Joined {
+            Answer::Waiting {
                 done: read.done.clone(),
                 deadline,
                 since: Instant::now(),
@@ -311,7 +314,11 @@ impl QuotaCache {
             }
             Answer::Ready(reading)
         } else {
-            Answer::Own(self.start(slot, provider_id, fingerprint, deadline, fetch()))
+            Answer::Waiting {
+                done: self.start(slot, provider_id, fingerprint, deadline, fetch()),
+                deadline,
+                since: Instant::now(),
+            }
         };
         PendingQuota { answer }
     }
@@ -445,28 +452,26 @@ pub struct PendingQuota {
 
 enum Answer {
     Ready(QuotaReading),
-    /// A read started for this caller, which answers by the caller's deadline itself.
-    Own(watch::Receiver<Option<QuotaReading>>),
-    /// Another caller's read of the same probe, whose deadline may be later than this one's.
-    Joined {
+    /// A read of this caller's probe: started for it, or another caller's that it joined.
+    Waiting {
         done: watch::Receiver<Option<QuotaReading>>,
+        /// This caller's own deadline.
         deadline: Instant,
         since: Instant,
     },
 }
 
 impl PendingQuota {
-    /// The answer. A caller that joined another caller's read gives up at its own deadline;
-    /// the read goes on for the rest.
+    /// The answer. Every caller gives up a second past its own deadline, even if the read it
+    /// waits for is stuck; the read goes on for the rest.
     pub async fn wait(self) -> QuotaReading {
         match self.answer {
             Answer::Ready(reading) => reading,
-            Answer::Own(done) => finished(done).await,
-            Answer::Joined {
+            Answer::Waiting {
                 done,
                 deadline,
                 since,
-            } => timeout_at(deadline, finished(done))
+            } => timeout_at(deadline + ANSWER_GRACE, finished(done))
                 .await
                 .unwrap_or_else(|_elapsed| {
                     failed(QuotaError::Timeout {
@@ -1384,7 +1389,7 @@ mod tests {
         let joined = cache
             .read_with("grok", 1, false, soon, answer(9, Duration::ZERO))
             .await;
-        assert!(Instant::now() <= soon + Duration::from_millis(1));
+        assert!(Instant::now() <= soon + ANSWER_GRACE);
         assert!(
             joined
                 .outcome
@@ -1423,6 +1428,28 @@ mod tests {
             plan(&next),
             Some("1"),
             "the removed provider's answer was stored"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_caller_gives_up_at_its_deadline_even_if_its_read_is_stuck() {
+        let cache = QuotaCache::default();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        // A read that ignores its deadline (say, a launch blocked on a hung file system).
+        let stuck = cache
+            .read_with(
+                "codex",
+                1,
+                false,
+                deadline,
+                answer(1, Duration::from_secs(3600)),
+            )
+            .await;
+        assert!(Instant::now() <= deadline + ANSWER_GRACE);
+        assert!(
+            stuck
+                .outcome
+                .is_err_and(|f| f.failure.kind == QuotaFailureKind::Timeout)
         );
     }
 }

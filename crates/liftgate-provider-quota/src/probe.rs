@@ -483,14 +483,38 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_hung_cli_times_out_and_is_killed() {
-        let mut p = probe("/bin/sh", &["-c", "sleep 600"]);
-        p.limits.timeout = Duration::from_millis(300);
+        use std::io::Read;
+
+        let dir = std::env::temp_dir().join(format!("liftgate-quota-hung-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fifo = dir.join("alive");
         for driver in [QuotaDriver::Agy(AgyUsage), QuotaDriver::Grok(GrokBilling)] {
-            let err = read_quota(&driver, &p).await.unwrap_err();
+            // The CLI holds the FIFO open for as long as it lives.
+            let _ = std::fs::remove_file(&fifo);
+            let made = std::process::Command::new("mkfifo").arg(&fifo).status();
+            assert!(made.unwrap().success());
+            let script = format!("exec 3>'{}'; exec sleep 600", fifo.display());
+            let p = probe("/bin/sh", &["-c", script.as_str()]);
+            let read = tokio::spawn(async move { read_quota(&driver, &p).await });
+            // Opening the FIFO waits until the CLI has opened its end; a blocking task keeps the
+            // paused clock still meanwhile. Then the clock jumps to the deadline.
+            let path = fifo.clone();
+            let opened = tokio::task::spawn_blocking(move || std::fs::File::open(path)).await;
+            let mut alive = opened.unwrap().unwrap();
+            let err = read.await.unwrap().unwrap_err();
             assert_eq!(err.kind(), QuotaFailureKind::Timeout, "{driver:?}");
+            // Its process group was killed with the read: nothing holds the FIFO open any more.
+            let since = std::time::Instant::now();
+            let closed = tokio::task::spawn_blocking(move || alive.read_to_end(&mut Vec::new()));
+            assert_eq!(closed.await.unwrap().unwrap(), 0);
+            assert!(
+                since.elapsed() < Duration::from_secs(60),
+                "{driver:?}: the CLI outlived its read"
+            );
         }
+        let _ = std::fs::remove_file(&fifo);
     }
 
     #[cfg(unix)]

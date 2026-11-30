@@ -808,10 +808,8 @@ pub fn which_in_path(bin: &str) -> Option<PathBuf> {
     }
     let path_os = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&path_os) {
-        let full = dir.join(trimmed);
-        if full.is_file() {
-            return Some(full);
-        }
+        // Windows starts only these, and an npm install puts an extensionless shell script
+        // next to its `.cmd` shim.
         if cfg!(windows) {
             for ext in ["exe", "cmd", "bat"] {
                 let with_ext = dir.join(format!("{trimmed}.{ext}"));
@@ -819,6 +817,10 @@ pub fn which_in_path(bin: &str) -> Option<PathBuf> {
                     return Some(with_ext);
                 }
             }
+        }
+        let full = dir.join(trimmed);
+        if full.is_file() {
+            return Some(full);
         }
     }
     None
