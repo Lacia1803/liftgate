@@ -525,23 +525,16 @@ export function Tabs<T extends string>({
     tabs.findIndex((tab) => tab.value === value),
   );
   const onKeyDown = (event: React.KeyboardEvent): void => {
-    const last = tabs.length - 1;
-    const next =
-      event.key === "ArrowRight"
-        ? current === last
-          ? 0
-          : current + 1
-        : event.key === "ArrowLeft"
-          ? current === 0
-            ? last
-            : current - 1
-          : event.key === "Home"
-            ? 0
-            : event.key === "End"
-              ? last
-              : null;
-    const tab = next === null ? undefined : tabs[next];
-    if (next === null || !tab) return;
+    const count = tabs.length;
+    const moves: Partial<Record<string, number>> = {
+      ArrowRight: (current + 1) % count,
+      ArrowLeft: (current - 1 + count) % count,
+      Home: 0,
+      End: count - 1,
+    };
+    const next = moves[event.key];
+    const tab = next === undefined ? undefined : tabs[next];
+    if (next === undefined || !tab) return;
     event.preventDefault();
     buttons.current[next]?.focus();
     if (tab.value !== value) onChange(tab.value);

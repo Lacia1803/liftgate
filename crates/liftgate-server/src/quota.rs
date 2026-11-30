@@ -15,7 +15,6 @@ use liftgate_types::{
     provider::{ApiKeySource, ProviderId, ProviderProfileConfig},
     quota::{ProviderQuota, QuotaReport},
 };
-use tokio::task::JoinSet;
 use tokio::time::Instant;
 
 use crate::{
@@ -50,7 +49,7 @@ pub async fn read_quota_report(
     // Every read is registered with the cache before anything awaits, so a provider removed
     // meanwhile is forgotten below together with its reads.
     let mut pending = Vec::new();
-    for (index, (profile, proxy)) in profiles.into_iter().enumerate() {
+    for (profile, proxy) in profiles {
         if !profile.enabled || only.as_ref().is_some_and(|id| *id != profile.id) {
             continue;
         }
@@ -67,27 +66,17 @@ pub async fn read_quota_report(
             registry
                 .quota_cache()
                 .begin(profile.id.as_str(), driver, probe, force, deadline);
-        pending.push((index, profile, revision, read));
+        pending.push((profile, revision, read));
     }
     // A removal that raced the registration above drops those reads' slots too.
     registry.forget_removed_quota(&registry.profiles_with_effective_proxy());
 
-    let mut reads = JoinSet::new();
-    for (index, profile, revision, read) in pending {
-        reads.spawn(async move { (index, provider_quota(&profile, revision, read.wait().await)) });
+    // The reads already run on the cache's tasks: awaiting them in order costs no time.
+    let mut providers = Vec::with_capacity(pending.len());
+    for (profile, revision, read) in pending {
+        providers.push(provider_quota(&profile, revision, read.wait().await));
     }
-
-    let mut done = Vec::with_capacity(reads.len());
-    while let Some(joined) = reads.join_next().await {
-        match joined {
-            Ok(entry) => done.push(entry),
-            Err(err) => tracing::warn!(error = ?err, "provider quota task failed"),
-        }
-    }
-    done.sort_unstable_by_key(|(index, _)| *index);
-    QuotaReport {
-        providers: done.into_iter().map(|(_, quota)| quota).collect(),
-    }
+    QuotaReport { providers }
 }
 
 fn provider_quota(
