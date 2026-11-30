@@ -50,6 +50,8 @@ const AT_RESET = "col-[2] row-[1] @min-[520px]:col-[4]";
 interface Target {
   id: string;
   account: string;
+  /** The profile's `launch_revision` (empty from gateways without one). */
+  revision: string;
 }
 
 function accountOf(provider: ProviderTelemetrySummary): string {
@@ -60,15 +62,15 @@ function accountOf(provider: ProviderTelemetrySummary): string {
 function targetsKey(providers: readonly ProviderTelemetrySummary[]): string {
   return providers
     .filter((p) => p.enabled && isStatefulProvider(p))
-    .map((p) => `${p.id}\t${accountOf(p)}`)
+    .map((p) => `${p.id}\t${accountOf(p)}\t${p.launch_revision ?? ""}`)
     .join("\n");
 }
 
 function parseTargets(key: string): Target[] {
   return key
     ? key.split("\n").map((line) => {
-        const tab = line.indexOf("\t");
-        return { id: line.slice(0, tab), account: line.slice(tab + 1) };
+        const [id = "", account = "", revision = ""] = line.split("\t");
+        return { id, account, revision };
       })
     : [];
 }
@@ -95,6 +97,8 @@ interface ClientQuotas {
   latest: Map<string, number>;
   /** Last answer per provider, so coming back to the view paints at once. */
   memory: Map<string, { account: string; quota: ProviderQuota }>;
+  /** Gateway version that has no quota endpoint (`404`): not asked again until it changes. */
+  unsupported: string | null;
 }
 
 const perClient = new WeakMap<GatewayClient, ClientQuotas>();
@@ -103,7 +107,7 @@ let generations = 0;
 function sharedOf(client: GatewayClient): ClientQuotas {
   let state = perClient.get(client);
   if (!state) {
-    state = { latest: new Map(), memory: new Map() };
+    state = { latest: new Map(), memory: new Map(), unsupported: null };
     perClient.set(client, state);
   }
   return state;
@@ -122,29 +126,31 @@ function isAuthFailure(err: unknown): boolean {
 function useProviderQuotas(targets: readonly Target[], gatewayVersion: string) {
   const { client } = useGateway();
   const [rows, setRows] = useState<Record<string, Row>>({});
-  const [unsupported, setUnsupported] = useState(false);
+  const [unsupported, setUnsupported] = useState(() => sharedOf(client).unsupported === gatewayVersion);
   const [forcing, setForcing] = useState(0);
   const clientRef = useRef(client);
-  const unsupportedRef = useRef(false);
+  const versionRef = useRef(gatewayVersion);
   /** The request this panel awaits per provider, so it never asks twice at once for one account. */
   const busy = useRef(new Map<string, { generation: number; account: string }>());
 
   // Declared before the read effect so a new client or gateway is reset before it is read.
   useEffect(() => {
     clientRef.current = client;
-    unsupportedRef.current = false;
+    versionRef.current = gatewayVersion;
     busy.current = new Map();
     setRows({});
-    setUnsupported(false);
+    setUnsupported(sharedOf(client).unsupported === gatewayVersion);
     setForcing(0);
   }, [client, gatewayVersion]);
 
   const read = useCallback(
     /** `loud` reads dim the card and spin the button; background re-reads stay quiet. */
     (list: readonly Target[], force: boolean, loud: boolean) => {
-      if (unsupportedRef.current) return;
-      const { latest, memory } = sharedOf(client);
-      for (const { id, account } of list) {
+      const shared = sharedOf(client);
+      const version = versionRef.current;
+      if (shared.unsupported === version) return;
+      const { latest, memory } = shared;
+      for (const { id, account, revision } of list) {
         if (!force && busy.current.get(id)?.account === account) continue;
         const generation = ++generations;
         latest.set(id, generation);
@@ -164,6 +170,8 @@ function useProviderQuotas(targets: readonly Target[], gatewayVersion: string) {
             (report) => {
               if (!owns()) return;
               const quota = report.providers.find((p) => p.provider_id === id) ?? null;
+              // Read with a profile this snapshot does not show yet: the next snapshot reads it.
+              if (quota?.launch_revision && revision && quota.launch_revision !== revision) return;
               if (quota?.snapshot) memory.set(id, { account, quota });
               else memory.delete(id);
               setRows((prev) => ({
@@ -174,7 +182,7 @@ function useProviderQuotas(targets: readonly Target[], gatewayVersion: string) {
             (err: unknown) => {
               if (!owns()) return;
               if (isUnsupported(err)) {
-                unsupportedRef.current = true;
+                shared.unsupported = version;
                 setUnsupported(true);
               }
               const message = errorMessage(err);
@@ -227,6 +235,11 @@ function useProviderQuotas(targets: readonly Target[], gatewayVersion: string) {
 
 /** Finished turns show in the quota within this long: one forced read per interval at most. */
 const TURN_REFRESH = MINUTE;
+/**
+ * A finished turn is read no sooner than this, past the gateway's 5 s refresh throttle, so the
+ * read is never answered with a snapshot taken before the turn.
+ */
+const TURN_GRACE = 6_000;
 
 /** Calls so far per provider (`null` before the gateway reports usage), as a stable string. */
 function callsKey(usage: UsageSummary | undefined): string | null {
@@ -255,6 +268,8 @@ function useRefreshAfterTurns(calls: string | null, refresh: (ids: ReadonlySet<s
   const { client } = useGateway();
   const seen = useRef<{ client: GatewayClient; calls: Map<string, string> } | null>(null);
   const pending = useRef(new Set<string>());
+  /** When the oldest pending turn was seen. */
+  const pendingSince = useRef(0);
   const lastRead = useRef(0);
   const [due, setDue] = useState(0);
   useEffect(() => {
@@ -270,6 +285,7 @@ function useRefreshAfterTurns(calls: string | null, refresh: (ids: ReadonlySet<s
     let added = false;
     for (const [id, count] of now) {
       if (before.calls.get(id) === count || pending.current.has(id)) continue;
+      if (pending.current.size === 0) pendingSince.current = Date.now();
       pending.current.add(id);
       added = true;
     }
@@ -284,7 +300,7 @@ function useRefreshAfterTurns(calls: string | null, refresh: (ids: ReadonlySet<s
         pending.current = new Set();
         refresh(ids);
       },
-      Math.max(0, lastRead.current + TURN_REFRESH - Date.now()),
+      Math.max(0, lastRead.current + TURN_REFRESH - Date.now(), pendingSince.current + TURN_GRACE - Date.now()),
     );
     return () => window.clearTimeout(timer);
   }, [due, refresh]);
@@ -418,12 +434,11 @@ function MeterLine({ meter, now, t }: { meter: QuotaMeter; now: number; t: Quota
         {unknown ? (
           // Nothing reported: an empty dashed track, never a bar that reads as full.
           <div className="h-[6px] rounded-[3px] border border-dashed border-line-strong" aria-hidden="true" />
+        ) : paused ? (
+          // Not counted: an empty track, announced only through the value text (never as 0%).
+          <div className="lg-meter" aria-hidden="true" />
         ) : (
-          <Meter
-            ratio={paused ? 0 : (meter.remaining ?? 0)}
-            tone={tone === "ok" ? undefined : tone}
-            label={`${label}: ${value}`}
-          />
+          <Meter ratio={meter.remaining ?? 0} tone={tone === "ok" ? undefined : tone} label={`${label}: ${value}`} />
         )}
       </div>
       <span

@@ -4,7 +4,7 @@
 use liftgate_types::quota::{
     MeterStatus, QuotaGroup, QuotaMeter, QuotaSnapshot, RemainingFraction,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 
 use crate::{
@@ -18,10 +18,16 @@ pub const AGY_USAGE_ARGS: [&str; 4] = ["-p", "/usage", "--output-format", "json"
 /// The verdict and the raw payload: the payload is decoded only once the verdict is a success.
 #[derive(Deserialize)]
 struct UsageEnvelope {
-    #[serde(default)]
+    /// `Some(Value::Null)` for an explicit `null`, which is no success, unlike a missing field.
+    #[serde(default, deserialize_with = "present")]
     status: Option<Value>,
     #[serde(default)]
     command: Option<Value>,
+}
+
+/// Keeps a field that is present, even as `null`.
+fn present<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Value>, D::Error> {
+    Value::deserialize(deserializer).map(Some)
 }
 
 #[derive(Deserialize)]
@@ -245,13 +251,18 @@ mod tests {
         assert_eq!(err.kind(), QuotaFailureKind::Malformed);
         let err = parse_agy_usage(r#"{"status":"SUCCESS","response":"ok"}"#).unwrap_err();
         assert_eq!(err.kind(), QuotaFailureKind::Malformed);
-        // A verdict that is not a string is no success, and names no status of its own.
-        let err = parse_agy_usage(r#"{"status":42,"command":{"data":{"groups":[]}}}"#).unwrap_err();
-        assert_eq!(err.kind(), QuotaFailureKind::Upstream);
-        assert_eq!(
-            err.to_failure().message,
-            "`agy /usage` reported status UNKNOWN"
-        );
+        // A verdict that is not a string (`null` included) is no success, and names no status.
+        for status in ["42", "null"] {
+            let err = parse_agy_usage(&format!(
+                r#"{{"status":{status},"command":{{"data":{{"groups":[]}}}}}}"#
+            ))
+            .unwrap_err();
+            assert_eq!(err.kind(), QuotaFailureKind::Upstream, "{status}");
+            assert_eq!(
+                err.to_failure().message,
+                "`agy /usage` reported status UNKNOWN"
+            );
+        }
         assert_eq!(
             parse_agy_usage("").unwrap_err().kind(),
             QuotaFailureKind::Malformed

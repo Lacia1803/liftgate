@@ -27,10 +27,10 @@ mod transport;
 
 pub use agy::{AGY_USAGE_ARGS, parse_agy_usage};
 pub use cache::{LastGood, QuotaCache, QuotaCacheConfig, QuotaFailed, QuotaReading};
-pub use codex::{parse_codex_account, parse_codex_rate_limits};
+pub use codex::{CodexAccount, parse_codex_account, parse_codex_rate_limits};
 pub use error::{JsonFault, QuotaError};
 pub use grok::parse_grok_billing;
 pub use probe::{
-    AgyUsage, CodexRateLimits, GrokBilling, ProbeLogin, QuotaDriver, QuotaLimits, QuotaProbe,
-    QuotaSource, read_quota,
+    AccountTag, AgyUsage, CodexRateLimits, GrokBilling, ProbeLogin, QuotaDriver, QuotaLimits,
+    QuotaProbe, QuotaSource, read_quota,
 };

@@ -5121,7 +5121,10 @@ async fn handle_get_quota<B: AcpBackend>(
         .and_then(|v| v.to_str().ok())
         .or_else(|| uri.authority().map(|a| a.as_str()))
         .unwrap_or_default();
-    if !(keyed || rebinding_safe_host(host)) || !dashboard_origin_ok(&headers, keyed) {
+    if !(keyed || rebinding_safe_host(host))
+        || !dashboard_origin_ok(&headers, keyed)
+        || !quota_client_ok(&headers, host, keyed)
+    {
         return forbidden_origin_response();
     }
     let only = match query_param(&uri, "provider") {
@@ -5145,7 +5148,27 @@ async fn handle_get_quota<B: AcpBackend>(
     let report =
         crate::quota::read_quota_report(state.telemetry.provider_registry(), ctx, only, force)
             .await;
-    Json(report).into_response()
+    // Account data, read under the guards above: no HTTP cache may hand it out again.
+    ([(header::CACHE_CONTROL, "no-store")], Json(report)).into_response()
+}
+
+/// Header the dashboard sends with quota reads, and that direct clients of a keyless gateway
+/// on a non-loopback address must send too (any value).
+const QUOTA_CLIENT_HEADER: &str = "x-liftgate-client";
+
+/// Over plain HTTP to a non-loopback address, a browser sends neither `Origin` nor
+/// `Sec-Fetch-Site` on a cross-site no-CORS `GET` (`<img src>`), so any page could start the
+/// CLIs of a keyless gateway there. Such a request must carry [`QUOTA_CLIENT_HEADER`], which a
+/// no-CORS request cannot send; a page can only add it after a CORS preflight, and then its
+/// `Origin` shows. Loopback hosts are exempt: browsers always send `Sec-Fetch-Site` to them.
+fn quota_client_ok(headers: &HeaderMap, host: &str, api_key_configured: bool) -> bool {
+    api_key_configured
+        || headers.contains_key(header::ORIGIN)
+        || headers.contains_key("sec-fetch-site")
+        || is_loopback_host(&authority_host(host))
+        || headers
+            .get(QUOTA_CLIENT_HEADER)
+            .is_some_and(|v| !v.is_empty())
 }
 
 fn telemetry_error(status: StatusCode, kind: &'static str, message: String) -> Response {

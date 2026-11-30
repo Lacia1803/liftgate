@@ -1123,6 +1123,8 @@ export interface ProviderQuota {
   provider_id: string;
   display_name: string;
   driver: ProviderDriverKind;
+  /** `launch_revision` of the profile the answer was read with (absent before 0.3.3). */
+  launch_revision?: string | null;
   /** When `snapshot` (or, without one, the failure) was read. */
   fetched_at_unix_ms: number;
   cached: boolean;

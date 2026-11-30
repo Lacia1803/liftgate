@@ -8,7 +8,7 @@ use liftgate_types::quota::{
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::error::QuotaError;
+use crate::{error::QuotaError, probe::AccountTag};
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -17,6 +17,8 @@ struct AccountResponse {
     account: Option<Account>,
     #[serde(default)]
     requires_openai_auth: bool,
+    #[serde(default)]
+    user_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -26,6 +28,10 @@ struct Account {
     kind: String,
     #[serde(default)]
     plan_type: Option<String>,
+    #[serde(default)]
+    email: Option<String>,
+    #[serde(default)]
+    workspace_name: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -84,22 +90,52 @@ struct ResetCredits {
     available_count: i64,
 }
 
-/// Checks that the CLI is signed in with a ChatGPT plan; returns the plan tier.
-pub fn parse_codex_account(result: Value) -> Result<Option<String>, QuotaError> {
+/// The ChatGPT sign-in `account/read` reports.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CodexAccount {
+    /// Plan tier (`plus`, `pro`, …).
+    pub plan: Option<String>,
+    /// Which user, workspace and plan it is, when the CLI names them.
+    pub tag: Option<AccountTag>,
+}
+
+/// Checks that the CLI is signed in to ChatGPT, the only login with plan windows (API keys,
+/// Amazon Bedrock and Vertex AI bill per use).
+pub fn parse_codex_account(result: Value) -> Result<CodexAccount, QuotaError> {
     let parsed: AccountResponse = serde_json::from_value(result)
         .map_err(|e| QuotaError::malformed("`account/read` result", &e))?;
-    match parsed.account {
-        None if parsed.requires_openai_auth => Err(QuotaError::SignedOut),
-        None => Err(QuotaError::Unsupported {
-            reason: "this Codex setup has no OpenAI account",
-        }),
-        Some(account) if account.kind.eq_ignore_ascii_case("apiKey") => {
-            Err(QuotaError::Unsupported {
-                reason: "API-key logins have no plan quota",
-            })
+    let account = match parsed.account {
+        None if parsed.requires_openai_auth => return Err(QuotaError::SignedOut),
+        None => {
+            return Err(QuotaError::Unsupported {
+                reason: "this Codex setup has no OpenAI account",
+            });
         }
-        Some(account) => Ok(account.plan_type),
-    }
+        Some(account) if account.kind.eq_ignore_ascii_case("chatgpt") => account,
+        Some(account) if account.kind.eq_ignore_ascii_case("apiKey") => {
+            return Err(QuotaError::Unsupported {
+                reason: "API-key logins have no plan quota",
+            });
+        }
+        Some(_) => {
+            return Err(QuotaError::Unsupported {
+                reason: "this Codex login has no plan quota",
+            });
+        }
+    };
+    let named = parsed.user_id.is_some() || account.email.is_some();
+    let tag = named.then(|| {
+        AccountTag::of((
+            &parsed.user_id,
+            &account.email,
+            &account.workspace_name,
+            &account.plan_type,
+        ))
+    });
+    Ok(CodexAccount {
+        plan: account.plan_type,
+        tag,
+    })
 }
 
 /// Converts `account/rateLimits/read` into one group per metered limit id.
@@ -205,18 +241,41 @@ mod tests {
 
     #[test]
     fn account_gate() {
-        let plan = parse_codex_account(
+        let account = parse_codex_account(
             json!({"account": {"type": "chatgpt", "planType": "pro"}, "requiresOpenaiAuth": true}),
         )
         .unwrap();
-        assert_eq!(plan.as_deref(), Some("pro"));
+        assert_eq!(account.plan.as_deref(), Some("pro"));
+        assert_eq!(account.tag, None, "an unnamed account has no tag");
         let signed_out =
             parse_codex_account(json!({"account": null, "requiresOpenaiAuth": true})).unwrap_err();
         assert_eq!(signed_out.kind(), QuotaFailureKind::SignedOut);
-        let api_key =
-            parse_codex_account(json!({"account": {"type": "apiKey"}, "requiresOpenaiAuth": true}))
-                .unwrap_err();
-        assert_eq!(api_key.kind(), QuotaFailureKind::Unsupported);
+        for kind in ["apiKey", "amazonBedrock", "gcp"] {
+            let err =
+                parse_codex_account(json!({"account": {"type": kind}, "requiresOpenaiAuth": true}))
+                    .unwrap_err();
+            assert_eq!(err.kind(), QuotaFailureKind::Unsupported, "{kind}");
+        }
+    }
+
+    #[test]
+    fn named_accounts_get_tags_that_tell_them_apart() {
+        let tag = |user: &str, email: &str, workspace: Option<&str>| {
+            parse_codex_account(json!({
+                "account": {"type": "chatgpt", "email": email, "planType": "pro", "workspaceName": workspace},
+                "requiresOpenaiAuth": true,
+                "userId": user,
+            }))
+            .unwrap()
+            .tag
+            .unwrap()
+        };
+        let a = tag("user-a", "a@example.com", None);
+        assert_eq!(a, tag("user-a", "a@example.com", None));
+        assert_ne!(a, tag("user-b", "b@example.com", None));
+        assert_ne!(a, tag("user-a", "a@example.com", Some("Team")));
+        // The tag hides who it is.
+        assert_eq!(format!("{a:?}"), "AccountTag(..)");
     }
 
     #[test]

@@ -3632,13 +3632,13 @@ async fn quota_endpoint_reads_each_stateful_provider_through_its_cli() {
             let _ = std::fs::remove_dir_all(&self.0);
         }
     }
-    let private = PrivateDir(
-        std::env::temp_dir().join(format!("liftgate-quota-e2e-{}", uuid::Uuid::new_v4())),
-    );
+    let path = std::env::temp_dir().join(format!("liftgate-quota-e2e-{}", uuid::Uuid::new_v4()));
     std::fs::DirBuilder::new()
         .mode(0o700)
-        .create(&private.0)
+        .create(&path)
         .unwrap();
+    // Guarded only once created here, so a failed creation removes nothing.
+    let private = PrivateDir(path);
     let dir = private.0.clone();
     // Exits non-zero unless invoked exactly as `agy -p /usage --output-format json`.
     let fake_agy = dir.join("fake-agy");
@@ -3707,6 +3707,10 @@ echo '{"status":"SUCCESS","command":{"data":{"groups":[{"name":"Gemini Models","
                 .await
                 .unwrap();
             let status = resp.status();
+            if status == StatusCode::OK && uri.starts_with("/api/telemetry/quota") {
+                // Account data: never reused by an HTTP cache past the guards.
+                assert_eq!(resp.headers()["cache-control"], "no-store", "{uri}");
+            }
             let body = to_bytes(resp.into_body(), 1 << 20).await.unwrap();
             (status, serde_json::from_slice::<Value>(&body).unwrap())
         }
@@ -3726,6 +3730,21 @@ echo '{"status":"SUCCESS","command":{"data":{"groups":[{"name":"Gemini Models","
     );
 
     let agy = &providers[0];
+    // Each answer names the profile revision it was read with, as the provider summaries do.
+    let (_, summaries) = get("/api/telemetry/providers").await;
+    for quota in providers {
+        let summary = summaries["providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["id"] == quota["provider_id"])
+            .unwrap();
+        assert_eq!(quota["launch_revision"].as_str().map(str::len), Some(16));
+        assert_eq!(
+            quota["launch_revision"], summary["launch_revision"],
+            "{quota}"
+        );
+    }
     assert_eq!(
         agy["snapshot"]["groups"][0]["meters"][0]["window_mins"], 300,
         "{agy}"
@@ -3797,6 +3816,9 @@ echo '{"status":"SUCCESS","command":{"data":{"groups":[{"name":"Gemini Models","
             ][..],
             // The same over plain HTTP, where browsers send no fetch metadata at all.
             &[("host", "rebind.example:8787")][..],
+            // A cross-site `<img src>` to a LAN address over plain HTTP: no browser signal.
+            &[("host", "192.168.1.5:8787")][..],
+            &[("host", "192.168.1.5:8787"), ("x-liftgate-client", "")][..],
         ] {
             assert_eq!(
                 browser(uri, headers).await,
@@ -3811,6 +3833,13 @@ echo '{"status":"SUCCESS","command":{"data":{"groups":[{"name":"Gemini Models","
         // The dashboard on its own `--ui-listen` port or the Vite dev server.
         &[LOOPBACK, ("origin", "http://127.0.0.1:5173")][..],
         &[LOOPBACK, ("origin", "http://127.0.0.1:8787")][..],
+        // `curl` and `lg` on the gateway host.
+        &[LOOPBACK][..],
+        // The dashboard (or a direct client) on a LAN address names itself.
+        &[
+            ("host", "192.168.1.5:8787"),
+            ("x-liftgate-client", "dashboard"),
+        ][..],
     ] {
         assert_eq!(
             browser("/api/telemetry/quota?provider=grok-acp", headers).await,

@@ -9,7 +9,7 @@ use liftgate_provider_quota::{
     LastGood, ProbeLogin, QuotaDriver, QuotaFailed, QuotaLimits, QuotaProbe, QuotaReading,
     QuotaSource,
 };
-use liftgate_provider_registry::which_in_path;
+use liftgate_provider_registry::{launch_revision, which_in_path};
 use liftgate_types::{
     config::ProxyUrl,
     provider::{ApiKeySource, ProviderId, ProviderProfileConfig},
@@ -107,6 +107,7 @@ fn provider_quota(profile: &ProviderProfileConfig, reading: QuotaReading) -> Pro
             profile.display_name.clone()
         },
         driver: profile.driver,
+        launch_revision: Some(launch_revision(profile)),
         fetched_at_unix_ms,
         cached: reading.cached,
         snapshot,

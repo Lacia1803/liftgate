@@ -179,11 +179,14 @@ export class HttpGatewayClient implements GatewayClient {
     return headers;
   }
 
-  private async request<T>(path: string, init?: { method?: string; body?: unknown }): Promise<T> {
+  private async request<T>(
+    path: string,
+    init?: { method?: string; body?: unknown; headers?: Record<string, string> },
+  ): Promise<T> {
     const hasBody = init?.body !== undefined;
     const resp = await fetch(`${this.base}${path}`, {
       method: init?.method ?? "GET",
-      headers: this.headers(hasBody),
+      headers: { ...this.headers(hasBody), ...init?.headers },
       body: hasBody ? JSON.stringify(init?.body) : undefined,
     });
     if (!resp.ok) {
@@ -338,7 +341,11 @@ export class HttpGatewayClient implements GatewayClient {
     if (options.provider) params.set("provider", options.provider);
     if (options.refresh) params.set("refresh", "1");
     const query = params.toString();
-    return this.request(query ? `/api/telemetry/quota?${query}` : "/api/telemetry/quota");
+    // A keyless gateway on a LAN address answers quota reads only to clients that name
+    // themselves, which a cross-site `<img src>` cannot.
+    return this.request(query ? `/api/telemetry/quota?${query}` : "/api/telemetry/quota", {
+      headers: { "X-Liftgate-Client": "dashboard" },
+    });
   }
 
   usageSeries(bounds: readonly number[]): Promise<UsageSeriesResponse> {

@@ -753,7 +753,8 @@ static LAUNCH_REVISION_KEY: LazyLock<RandomState> = LazyLock::new(RandomState::n
 
 /// Opaque revision of the settings that decide which account `profile` signs in to. A keyed
 /// hash, so dashboards can notice a change without learning the command line behind it.
-fn launch_revision(profile: &ProviderProfileConfig) -> String {
+#[must_use]
+pub fn launch_revision(profile: &ProviderProfileConfig) -> String {
     let revision = LAUNCH_REVISION_KEY.hash_one((
         profile.driver,
         &profile.command,

@@ -10,13 +10,13 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use liftgate_types::quota::{QuotaFailure, QuotaFailureKind, QuotaSnapshot};
 use tokio::sync::{Semaphore, watch};
-use tokio::time::Instant;
+use tokio::time::{Instant, timeout_at};
 use tokio_util::sync::{CancellationToken, DropGuard};
 use tokio_util::task::TaskTracker;
 
 use crate::{
     error::QuotaError,
-    probe::{QuotaProbe, QuotaSource, read_quota},
+    probe::{AccountTag, QuotaProbe, QuotaSource, read_quota_until},
 };
 
 const DEFAULT_TTL: Duration = Duration::from_secs(60);
@@ -94,6 +94,8 @@ struct Entry {
     fingerprint: u64,
     fetched_at: Instant,
     reading: QuotaReading,
+    /// The account behind [`Entry::last_good`], when its CLI named it.
+    account: Option<AccountTag>,
 }
 
 impl Entry {
@@ -108,6 +110,21 @@ impl Entry {
     }
 }
 
+/// What one read produced: its answer, and the account its CLI named on the way.
+struct Fetched {
+    result: Result<QuotaSnapshot, QuotaError>,
+    account: Option<AccountTag>,
+}
+
+impl From<Result<QuotaSnapshot, QuotaError>> for Fetched {
+    fn from(result: Result<QuotaSnapshot, QuotaError>) -> Self {
+        Self {
+            result,
+            account: None,
+        }
+    }
+}
+
 /// A read in progress, shared by every caller that asks for the same fingerprint meanwhile.
 struct Inflight {
     id: u64,
@@ -117,8 +134,10 @@ struct Inflight {
 
 struct Slot {
     entry: Option<Entry>,
-    /// The newest read; an older one, for a profile since changed, still runs for its callers.
-    inflight: Option<Inflight>,
+    /// Reads in progress, each answering the callers of its own probe.
+    reads: Vec<Inflight>,
+    /// The read most recently started or joined: only its answer replaces `entry`.
+    newest: Option<u64>,
     /// One CLI per provider: a read holds it from before its CLI starts until after the CLI
     /// was killed, so a read for a changed profile queues behind the running one.
     permit: Arc<Semaphore>,
@@ -128,7 +147,8 @@ impl Default for Slot {
     fn default() -> Self {
         Self {
             entry: None,
-            inflight: None,
+            reads: Vec::new(),
+            newest: None,
             permit: Arc::new(Semaphore::new(1)),
         }
     }
@@ -146,8 +166,8 @@ fn lock(slots: &Slots) -> MutexGuard<'_, HashMap<String, Slot>> {
 /// Reads run on the cache's own tasks rather than the caller's, so a caller that goes away (a
 /// closed tab, a dropped request) neither kills the CLI halfway nor lets the next caller start a
 /// second one. Every read answers the callers that asked for its probe, and a provider never
-/// runs two CLIs at once: a read for a changed profile waits for the running one (bounded by its
-/// deadline). Dropping the cache stops every read.
+/// runs two CLIs at once: a read for a changed profile queues behind the running one, and its
+/// deadline counts the time in the queue. Dropping the cache stops every read.
 pub struct QuotaCache {
     config: QuotaCacheConfig,
     slots: Slots,
@@ -188,7 +208,8 @@ impl QuotaCache {
 
     /// Reads `provider_id`'s quota through `source`, serving a fresh cached answer while the
     /// source and probe are unchanged. `force` skips the TTL (down to `min_refresh`); a caller
-    /// arriving while a read of the same probe runs joins it instead of starting another.
+    /// arriving while a read of the same probe runs or queues joins it instead of starting
+    /// another. `probe.limits.timeout` bounds the read from now, time in the queue included.
     pub async fn read<S>(
         &self,
         provider_id: &str,
@@ -200,9 +221,18 @@ impl QuotaCache {
         S: QuotaSource + Hash + Send + Sync + 'static,
     {
         let fingerprint = fingerprint(&source, &probe);
-        self.read_with(provider_id, fingerprint, force, move || async move {
-            read_quota(&source, &probe).await
-        })
+        let deadline = Instant::now() + probe.limits.timeout;
+        self.read_with(
+            provider_id,
+            fingerprint,
+            force,
+            deadline,
+            move || async move {
+                let mut account = None;
+                let result = read_quota_until(&source, &probe, deadline, &mut account).await;
+                Fetched { result, account }
+            },
+        )
         .await
     }
 
@@ -211,11 +241,12 @@ impl QuotaCache {
         provider_id: &str,
         fingerprint: u64,
         force: bool,
+        deadline: Instant,
         fetch: F,
     ) -> QuotaReading
     where
         F: FnOnce() -> Fut,
-        Fut: Future<Output = Result<QuotaSnapshot, QuotaError>> + Send + 'static,
+        Fut: Future<Output: Into<Fetched>> + Send + 'static,
     {
         let mut done = {
             let mut slots = lock(&self.slots);
@@ -223,9 +254,13 @@ impl QuotaCache {
             if let Some(reading) = self.fresh(slot, fingerprint, force) {
                 return reading;
             }
-            match &slot.inflight {
-                Some(inflight) if inflight.fingerprint == fingerprint => inflight.done.clone(),
-                Some(_) | None => self.start(slot, provider_id, fingerprint, fetch()),
+            if let Some(read) = slot.reads.iter().find(|r| r.fingerprint == fingerprint) {
+                // Asked for last, this probe's answer is the one to keep (a profile changed
+                // and changed back is not read twice).
+                slot.newest = Some(read.id);
+                read.done.clone()
+            } else {
+                self.start(slot, provider_id, fingerprint, deadline, fetch())
             }
         };
         // Cancel-safe: a caller dropped here leaves the read running for the next one.
@@ -270,18 +305,20 @@ impl QuotaCache {
         slot: &mut Slot,
         provider_id: &str,
         fingerprint: u64,
+        deadline: Instant,
         fetch: Fut,
     ) -> watch::Receiver<Option<QuotaReading>>
     where
-        Fut: Future<Output = Result<QuotaSnapshot, QuotaError>> + Send + 'static,
+        Fut: Future<Output: Into<Fetched>> + Send + 'static,
     {
         let id = self.next_read.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = watch::channel(None);
-        slot.inflight = Some(Inflight {
+        slot.reads.push(Inflight {
             id,
             fingerprint,
             done: rx.clone(),
         });
+        slot.newest = Some(id);
         let permit = Arc::clone(&slot.permit);
         let finish = Finish {
             slots: Arc::clone(&self.slots),
@@ -290,24 +327,34 @@ impl QuotaCache {
             fingerprint,
         };
         let stop = self.stop.clone();
+        let queued_at = Instant::now();
         self.reads.spawn(async move {
-            // Released when this task ends, after `fetch` (and with it the CLI's process
-            // group) was dropped. The cache is gone (gateway shutdown) when `stop` fires:
-            // dropping `fetch` kills the CLI, and `finish` clears the slot.
-            let _permit = tokio::select! {
+            // The permit is released when this task ends, after `fetch` (and with it the CLI's
+            // process group) was dropped. When `stop` fires (the cache is gone: gateway
+            // shutdown), dropping `fetch` kills the CLI and `finish` clears the slot.
+            let queued = tokio::select! {
                 biased;
                 () = stop.cancelled() => return,
-                permit = permit.acquire_owned() => match permit {
-                    Ok(permit) => permit,
-                    Err(_closed) => return,
-                },
+                permit = timeout_at(deadline, permit.acquire_owned()) => permit,
             };
-            let outcome = tokio::select! {
-                biased;
-                () = stop.cancelled() => return,
-                outcome = fetch => outcome,
+            let (_permit, fetched) = match queued {
+                Ok(Ok(permit)) => {
+                    let fetched: Fetched = tokio::select! {
+                        biased;
+                        () = stop.cancelled() => return,
+                        fetched = fetch => fetched.into(),
+                    };
+                    (Some(permit), fetched)
+                }
+                // The slot owns the semaphore and never closes it.
+                Ok(Err(_closed)) => return,
+                // Still queued at the deadline: the read times out without starting its CLI.
+                Err(_elapsed) => {
+                    let after = deadline.saturating_duration_since(queued_at);
+                    (None, Fetched::from(Err(QuotaError::Timeout { after })))
+                }
             };
-            let outcome = outcome.map_err(|err| {
+            let result = fetched.result.map_err(|err| {
                 let failure = err.to_failure();
                 tracing::warn!(
                     provider = %finish.provider_id,
@@ -318,9 +365,17 @@ impl QuotaCache {
                 failure
             });
             // Stored before callers wake, so one that refreshes right away finds it.
-            tx.send_replace(Some(finish.store(outcome)));
+            tx.send_replace(Some(finish.store(result, fetched.account)));
         });
         rx
+    }
+}
+
+/// False only when both reads named their account and the names differ.
+fn same_account(a: Option<AccountTag>, b: Option<AccountTag>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => a == b,
+        (None, _) | (_, None) => true,
     }
 }
 
@@ -334,36 +389,56 @@ struct Finish {
 }
 
 impl Finish {
-    /// Builds the reading for this read's callers (a passing failure keeps the probe's last good
-    /// answer) and stores it unless a read for a changed profile has started since.
-    fn store(&self, outcome: Result<QuotaSnapshot, QuotaFailure>) -> QuotaReading {
+    /// Builds the reading for this read's callers and stores it while this read is still the
+    /// provider's newest. A passing failure keeps the probe's last good answer, unless the CLI
+    /// has named another account since.
+    fn store(
+        &self,
+        result: Result<QuotaSnapshot, QuotaFailure>,
+        account: Option<AccountTag>,
+    ) -> QuotaReading {
         let mut slots = lock(&self.slots);
         let slot = slots.get_mut(&self.provider_id);
-        let outcome = outcome.map_err(|failure| QuotaFailed {
-            last_good: is_transient(failure.kind)
-                .then(|| {
-                    slot.as_ref()
-                        .and_then(|slot| slot.entry.as_ref())
-                        .filter(|entry| entry.fingerprint == self.fingerprint)
-                        .and_then(Entry::last_good)
-                })
-                .flatten(),
-            failure,
-        });
+        let previous = slot
+            .as_ref()
+            .and_then(|slot| slot.entry.as_ref())
+            .filter(|entry| entry.fingerprint == self.fingerprint);
+        let (outcome, entry_account) = match result {
+            Ok(snapshot) => (Ok(snapshot), account),
+            Err(failure) if is_transient(failure.kind) => {
+                let kept = previous
+                    .filter(|entry| same_account(entry.account, account))
+                    .and_then(|entry| Some((entry.last_good()?, entry.account)));
+                let (last_good, kept_account) = kept.unzip();
+                (
+                    Err(QuotaFailed { failure, last_good }),
+                    kept_account.flatten(),
+                )
+            }
+            Err(failure) => (
+                Err(QuotaFailed {
+                    failure,
+                    last_good: None,
+                }),
+                None,
+            ),
+        };
         let reading = QuotaReading {
             outcome,
             fetched_at_unix_ms: unix_now_ms(),
             cached: false,
         };
-        if let Some(slot) = slot
-            && slot.inflight.as_ref().is_some_and(|f| f.id == self.id)
-        {
-            slot.inflight = None;
-            slot.entry = Some(Entry {
-                fingerprint: self.fingerprint,
-                fetched_at: Instant::now(),
-                reading: reading.clone(),
-            });
+        if let Some(slot) = slot {
+            slot.reads.retain(|read| read.id != self.id);
+            if slot.newest == Some(self.id) {
+                slot.newest = None;
+                slot.entry = Some(Entry {
+                    fingerprint: self.fingerprint,
+                    fetched_at: Instant::now(),
+                    reading: reading.clone(),
+                    account: entry_account,
+                });
+            }
         }
         reading
     }
@@ -372,10 +447,11 @@ impl Finish {
 impl Drop for Finish {
     fn drop(&mut self) {
         let mut slots = lock(&self.slots);
-        if let Some(slot) = slots.get_mut(&self.provider_id)
-            && slot.inflight.as_ref().is_some_and(|f| f.id == self.id)
-        {
-            slot.inflight = None;
+        if let Some(slot) = slots.get_mut(&self.provider_id) {
+            slot.reads.retain(|read| read.id != self.id);
+            if slot.newest == Some(self.id) {
+                slot.newest = None;
+            }
         }
     }
 }
@@ -404,6 +480,11 @@ mod tests {
             plan: Some(n.to_string()),
             ..QuotaSnapshot::default()
         }
+    }
+
+    /// A deadline no test reaches.
+    fn far() -> Instant {
+        Instant::now() + Duration::from_secs(3600)
     }
 
     fn plan(reading: &QuotaReading) -> Option<&str> {
@@ -437,30 +518,35 @@ mod tests {
         let calls = Arc::new(AtomicUsize::new(0));
         let fetch = || counting(&calls, Duration::ZERO);
 
-        assert!(!cache.read_with("agy", 1, false, fetch()).await.cached);
+        assert!(
+            !cache
+                .read_with("agy", 1, false, far(), fetch())
+                .await
+                .cached
+        );
         tokio::time::advance(Duration::from_secs(30)).await;
-        let second = cache.read_with("agy", 1, false, fetch()).await;
+        let second = cache.read_with("agy", 1, false, far(), fetch()).await;
         assert!(second.cached);
         assert_eq!(plan(&second), Some("1"));
 
         tokio::time::advance(Duration::from_millis(1)).await;
         assert_eq!(
-            plan(&cache.read_with("agy", 1, true, fetch()).await),
+            plan(&cache.read_with("agy", 1, true, far(), fetch()).await),
             Some("2")
         );
         // Forced refreshes are throttled to one read per `min_refresh`.
         tokio::time::advance(Duration::from_secs(1)).await;
-        let throttled = cache.read_with("agy", 1, true, fetch()).await;
+        let throttled = cache.read_with("agy", 1, true, far(), fetch()).await;
         assert!(throttled.cached);
         assert_eq!(plan(&throttled), Some("2"));
         // A reconfigured provider (new fingerprint) is read again right away.
         assert_eq!(
-            plan(&cache.read_with("agy", 2, false, fetch()).await),
+            plan(&cache.read_with("agy", 2, false, far(), fetch()).await),
             Some("3")
         );
         tokio::time::advance(Duration::from_secs(61)).await;
         assert_eq!(
-            plan(&cache.read_with("agy", 2, false, fetch()).await),
+            plan(&cache.read_with("agy", 2, false, far(), fetch()).await),
             Some("4")
         );
 
@@ -472,17 +558,22 @@ mod tests {
         };
         assert!(
             cache
-                .read_with("codex", 1, false, timeout)
+                .read_with("codex", 1, false, far(), timeout)
                 .await
                 .outcome
                 .is_err()
         );
         tokio::time::advance(Duration::from_secs(10)).await;
-        assert!(cache.read_with("codex", 1, false, fetch()).await.cached);
+        assert!(
+            cache
+                .read_with("codex", 1, false, far(), fetch())
+                .await
+                .cached
+        );
         tokio::time::advance(Duration::from_secs(6)).await;
         assert!(
             cache
-                .read_with("codex", 1, false, fetch())
+                .read_with("codex", 1, false, far(), fetch())
                 .await
                 .outcome
                 .is_ok()
@@ -492,7 +583,7 @@ mod tests {
         let signed_out = || async { Err(QuotaError::SignedOut) };
         assert!(
             cache
-                .read_with("grok", 1, false, signed_out)
+                .read_with("grok", 1, false, far(), signed_out)
                 .await
                 .outcome
                 .is_err()
@@ -500,7 +591,7 @@ mod tests {
         tokio::time::advance(Duration::from_secs(30)).await;
         assert!(
             cache
-                .read_with("grok", 1, false, fetch())
+                .read_with("grok", 1, false, far(), fetch())
                 .await
                 .outcome
                 .is_err()
@@ -515,7 +606,7 @@ mod tests {
         for _ in 0..8 {
             let cache = Arc::clone(&cache);
             let fetch = counting(&calls, Duration::from_secs(1));
-            readers.spawn(async move { cache.read_with("grok", 7, true, fetch).await });
+            readers.spawn(async move { cache.read_with("grok", 7, true, far(), fetch).await });
         }
         while let Some(done) = readers.join_next().await {
             assert!(done.unwrap().outcome.is_ok());
@@ -532,7 +623,7 @@ mod tests {
                 Arc::clone(&cache),
                 counting(&calls, Duration::from_secs(10)),
             );
-            tokio::spawn(async move { cache.read_with("agy", 1, true, fetch).await })
+            tokio::spawn(async move { cache.read_with("agy", 1, true, far(), fetch).await })
         };
         tokio::time::sleep(Duration::from_secs(1)).await;
         first.abort();
@@ -540,14 +631,14 @@ mod tests {
 
         // A forced read right after joins the running read instead of spawning another CLI.
         let joined = cache
-            .read_with("agy", 1, true, counting(&calls, Duration::ZERO))
+            .read_with("agy", 1, true, far(), counting(&calls, Duration::ZERO))
             .await;
         assert_eq!(plan(&joined), Some("1"));
         assert!(!joined.cached);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         // Its answer is cached for the next caller too.
         let next = cache
-            .read_with("agy", 1, false, counting(&calls, Duration::ZERO))
+            .read_with("agy", 1, false, far(), counting(&calls, Duration::ZERO))
             .await;
         assert!(next.cached);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
@@ -567,7 +658,7 @@ mod tests {
         let cache = QuotaCache::default();
         let dropped = Arc::new(AtomicBool::new(false));
         let flag = DropFlag(Arc::clone(&dropped));
-        let reader = cache.read_with("agy", 1, false, move || async move {
+        let reader = cache.read_with("agy", 1, false, far(), move || async move {
             let _flag = flag;
             std::future::pending::<Result<QuotaSnapshot, QuotaError>>().await
         });
@@ -649,7 +740,9 @@ mod tests {
                 tracked(&seen, n, Duration::from_secs(5)),
             );
             callers.push(tokio::spawn(async move {
-                cache.read_with("codex", fingerprint, false, fetch).await
+                cache
+                    .read_with("codex", fingerprint, false, far(), fetch)
+                    .await
             }));
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
@@ -669,12 +762,12 @@ mod tests {
                 Arc::clone(&cache),
                 tracked(&seen, 1, Duration::from_secs(5)),
             );
-            tokio::spawn(async move { cache.read_with("grok", 1, false, fetch).await })
+            tokio::spawn(async move { cache.read_with("grok", 1, false, far(), fetch).await })
         };
         tokio::time::sleep(Duration::from_secs(1)).await;
         cache.retain(|_| false);
         let second = cache
-            .read_with("grok", 2, false, tracked(&seen, 2, Duration::ZERO))
+            .read_with("grok", 2, false, far(), tracked(&seen, 2, Duration::ZERO))
             .await;
         assert_eq!(plan(&second), Some("2"));
         assert_eq!(plan(&first.await.unwrap()), Some("1"));
@@ -694,11 +787,11 @@ mod tests {
             })
         };
         let good = cache
-            .read_with("agy", 1, false, counting(&calls, Duration::ZERO))
+            .read_with("agy", 1, false, far(), counting(&calls, Duration::ZERO))
             .await;
         tokio::time::advance(Duration::from_secs(61)).await;
 
-        let failed = cache.read_with("agy", 1, false, timeout).await;
+        let failed = cache.read_with("agy", 1, false, far(), timeout).await;
         let Err(failed) = failed.outcome else {
             panic!("the read timed out");
         };
@@ -708,19 +801,120 @@ mod tests {
 
         // Another passing failure still carries it; a lasting one drops it.
         tokio::time::advance(Duration::from_secs(16)).await;
-        let again = cache.read_with("agy", 1, false, timeout).await;
+        let again = cache.read_with("agy", 1, false, far(), timeout).await;
         assert!(again.outcome.is_err_and(|f| f.last_good.is_some()));
         tokio::time::advance(Duration::from_secs(16)).await;
         let signed_out = cache
-            .read_with("agy", 1, false, || async { Err(QuotaError::SignedOut) })
+            .read_with("agy", 1, false, far(), || async {
+                Err(QuotaError::SignedOut)
+            })
             .await;
         assert!(signed_out.outcome.is_err_and(|f| f.last_good.is_none()));
 
         // Another probe (a changed profile) never inherits it.
         cache
-            .read_with("codex", 1, false, counting(&calls, Duration::ZERO))
+            .read_with("codex", 1, false, far(), counting(&calls, Duration::ZERO))
             .await;
-        let other = cache.read_with("codex", 2, false, timeout).await;
+        let other = cache.read_with("codex", 2, false, far(), timeout).await;
         assert!(other.outcome.is_err_and(|f| f.last_good.is_none()));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_read_queued_past_its_deadline_times_out_without_starting() {
+        let cache = Arc::new(QuotaCache::default());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let first = {
+            let (cache, fetch) = (
+                Arc::clone(&cache),
+                counting(&calls, Duration::from_secs(20)),
+            );
+            tokio::spawn(async move { cache.read_with("grok", 1, false, far(), fetch).await })
+        };
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        // A changed profile queues behind the running read; its deadline counts the wait.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let queued = cache
+            .read_with("grok", 2, false, deadline, counting(&calls, Duration::ZERO))
+            .await;
+        let Err(failed) = queued.outcome else {
+            panic!("the queued read answered");
+        };
+        assert_eq!(failed.failure.kind, QuotaFailureKind::Timeout);
+        assert_eq!(Instant::now(), deadline, "it gave up at its deadline");
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "its CLI never started");
+        assert!(first.await.unwrap().outcome.is_ok());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_profile_changed_back_joins_its_running_read() {
+        let cache = Arc::new(QuotaCache::default());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let ask = |fingerprint| {
+            let (cache, fetch) = (Arc::clone(&cache), counting(&calls, Duration::from_secs(5)));
+            tokio::spawn(async move {
+                cache
+                    .read_with("codex", fingerprint, false, far(), fetch)
+                    .await
+            })
+        };
+        // A, then B while A runs, then A again while B waits for A.
+        let a = ask(1);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let b = ask(2);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let a_again = ask(1);
+        let (a, b, a_again) = (a.await.unwrap(), b.await.unwrap(), a_again.await.unwrap());
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "A was read twice");
+        assert_eq!(plan(&a), Some("1"));
+        assert_eq!(plan(&a_again), Some("1"));
+        assert_eq!(plan(&b), Some("2"));
+        // A was asked for last, so its answer is the one cached.
+        let cached = cache
+            .read_with("codex", 1, false, far(), counting(&calls, Duration::ZERO))
+            .await;
+        assert!(cached.cached);
+        assert_eq!(plan(&cached), Some("1"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_passing_failure_never_falls_back_to_another_account() {
+        let cache = QuotaCache::default();
+        let (a, b) = (AccountTag::of("a"), AccountTag::of("b"));
+        let timed_out = |account: Option<AccountTag>| {
+            move || async move {
+                Fetched {
+                    result: Err(QuotaError::Timeout {
+                        after: Duration::from_secs(30),
+                    }),
+                    account,
+                }
+            }
+        };
+        let good = cache
+            .read_with("codex", 1, false, far(), move || async move {
+                Fetched {
+                    result: Ok(snapshot(1)),
+                    account: Some(a),
+                }
+            })
+            .await;
+        assert!(good.outcome.is_ok());
+
+        // The same account, or one the CLI did not get to name, keeps the last good answer.
+        for account in [Some(a), None] {
+            tokio::time::advance(Duration::from_secs(61)).await;
+            let failed = cache
+                .read_with("codex", 1, false, far(), timed_out(account))
+                .await;
+            assert!(failed.outcome.is_err_and(|f| f.last_good.is_some()));
+        }
+        // Another account never shows the first one's numbers, now or after.
+        for account in [Some(b), None] {
+            tokio::time::advance(Duration::from_secs(61)).await;
+            let failed = cache
+                .read_with("codex", 1, false, far(), timed_out(account))
+                .await;
+            assert!(failed.outcome.is_err_and(|f| f.last_good.is_none()));
+        }
     }
 }

@@ -175,12 +175,16 @@ pub struct QuotaFailure {
 ///
 /// `snapshot` alone is a current answer and `error` alone a failed read. Both together mean
 /// the newest read failed for a passing reason (`timeout`, `upstream`) and `snapshot` is the
-/// same probe's last good answer, read at `fetched_at_unix_ms`.
+/// same login's last good answer, read at `fetched_at_unix_ms`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ProviderQuota {
     pub provider_id: String,
     pub display_name: String,
     pub driver: ProviderDriverKind,
+    /// `launch_revision` of the profile this answer was read with (as in the provider
+    /// summaries), so a client can tell it from an answer for a profile since changed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_revision: Option<String>,
     /// When `snapshot` (or, without one, the failure) was obtained from the provider (unix ms).
     pub fetched_at_unix_ms: u64,
     /// Served from the gateway's short-lived cache.

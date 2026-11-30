@@ -2,7 +2,9 @@
 //! closed set of sources a provider driver maps to.
 
 use std::future::Future;
+use std::hash::{BuildHasher, Hash, RandomState};
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use liftgate_provider_stateful::adapters::StatefulDialect;
@@ -63,6 +65,27 @@ pub struct QuotaProbe {
     pub limits: QuotaLimits,
 }
 
+/// Which account a CLI reported being signed in to, as an opaque tag: a hash keyed per gateway
+/// process, never shown or logged. It only tells two accounts apart, so a passing failure never
+/// stands in another account's last answer.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct AccountTag(u64);
+
+/// Key of [`AccountTag`], random per gateway process.
+static ACCOUNT_TAG_KEY: LazyLock<RandomState> = LazyLock::new(RandomState::new);
+
+impl AccountTag {
+    pub(crate) fn of(identity: impl Hash) -> Self {
+        Self(ACCOUNT_TAG_KEY.hash_one(identity))
+    }
+}
+
+impl std::fmt::Debug for AccountTag {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AccountTag(..)")
+    }
+}
+
 /// Reads the remaining plan allowance of one provider account through its official CLI.
 ///
 /// The built-in sources are zero-sized and [`QuotaDriver`] dispatches to them with a
@@ -81,11 +104,14 @@ pub trait QuotaSource {
         &[]
     }
 
-    /// Reads the quota; `deadline` bounds every step of the read.
+    /// Reads the quota; `deadline` bounds every step of the read. A source whose CLI says which
+    /// account is signed in stores its tag in `account` as soon as it knows, so the tag
+    /// outlives a later failure or timeout.
     fn read(
         &self,
         probe: &QuotaProbe,
         deadline: Instant,
+        account: &mut Option<AccountTag>,
     ) -> impl Future<Output = Result<QuotaSnapshot, QuotaError>> + Send;
 }
 
@@ -96,6 +122,17 @@ pub async fn read_quota<S: QuotaSource + Sync>(
     source: &S,
     probe: &QuotaProbe,
 ) -> Result<QuotaSnapshot, QuotaError> {
+    let deadline = Instant::now() + probe.limits.timeout;
+    read_quota_until(source, probe, deadline, &mut None).await
+}
+
+/// [`read_quota`] bounded by `deadline` instead, recording the account the CLI names.
+pub(crate) async fn read_quota_until<S: QuotaSource + Sync>(
+    source: &S,
+    probe: &QuotaProbe,
+    deadline: Instant,
+    account: &mut Option<AccountTag>,
+) -> Result<QuotaSnapshot, QuotaError> {
     match probe.login {
         ProbeLogin::ApiKey => {
             return Err(QuotaError::Unsupported {
@@ -104,8 +141,7 @@ pub async fn read_quota<S: QuotaSource + Sync>(
         }
         ProbeLogin::Cli => {}
     }
-    let deadline = Instant::now() + probe.limits.timeout;
-    let mut snapshot = timeout_at(deadline, source.read(probe, deadline))
+    let mut snapshot = timeout_at(deadline, source.read(probe, deadline, account))
         .await
         .unwrap_or(Err(QuotaError::Timeout {
             after: probe.limits.timeout,
@@ -145,6 +181,7 @@ impl QuotaSource for AgyUsage {
         &self,
         probe: &QuotaProbe,
         deadline: Instant,
+        _account: &mut Option<AccountTag>,
     ) -> Result<QuotaSnapshot, QuotaError> {
         let out = run_one_shot(probe, deadline).await?;
         let parsed = parse_agy_usage(&String::from_utf8_lossy(&out.stdout));
@@ -178,6 +215,7 @@ impl QuotaSource for CodexRateLimits {
         &self,
         probe: &QuotaProbe,
         deadline: Instant,
+        account: &mut Option<AccountTag>,
     ) -> Result<QuotaSnapshot, QuotaError> {
         let rpc = RpcSession::spawn(probe, deadline)?;
         let _: Value = rpc
@@ -187,14 +225,15 @@ impl QuotaSource for CodexRateLimits {
             )
             .await?;
         rpc.notify("initialized", json!({})).await?;
-        let plan = parse_codex_account(rpc.request("account/read", json!({})).await?)?;
+        let signed_in = parse_codex_account(rpc.request("account/read", json!({})).await?)?;
+        *account = signed_in.tag;
         let limits = rpc
             .request(
                 "account/rateLimits/read",
                 json!({"excludeResetCreditDetails": true}),
             )
             .await?;
-        parse_codex_rate_limits(limits, plan)
+        parse_codex_rate_limits(limits, signed_in.plan)
     }
 }
 
@@ -216,6 +255,7 @@ impl QuotaSource for GrokBilling {
         &self,
         probe: &QuotaProbe,
         deadline: Instant,
+        _account: &mut Option<AccountTag>,
     ) -> Result<QuotaSnapshot, QuotaError> {
         let rpc = RpcSession::spawn(probe, deadline)?;
         let _: Value = rpc
@@ -300,11 +340,12 @@ impl QuotaSource for QuotaDriver {
         &self,
         probe: &QuotaProbe,
         deadline: Instant,
+        account: &mut Option<AccountTag>,
     ) -> Result<QuotaSnapshot, QuotaError> {
         match self {
-            Self::Agy(s) => s.read(probe, deadline).await,
-            Self::Codex(s) => s.read(probe, deadline).await,
-            Self::Grok(s) => s.read(probe, deadline).await,
+            Self::Agy(s) => s.read(probe, deadline, account).await,
+            Self::Codex(s) => s.read(probe, deadline, account).await,
+            Self::Grok(s) => s.read(probe, deadline, account).await,
         }
     }
 }
