@@ -618,23 +618,23 @@ function ProviderRow({ id, row, now, t }: { id: string; row: Row | undefined; no
       <div className={PROVIDER_HEAD} title={snap?.note ?? undefined}>
         <div className={cn(LINE_H, "flex min-w-0 items-center overflow-hidden")}>
           <ProviderBadge id={id} />
-          {blocked && (
-            <span className="ml-2 shrink-0" title={t.blockedHint}>
-              <Pill tone="err">{t.blocked}</Pill>
-            </span>
-          )}
-          {stale && (
-            <span className="ml-2 shrink-0" title={stale}>
-              <Pill tone="warn">{t.stale}</Pill>
-            </span>
-          )}
         </div>
-        {facts.length > 0 && (
-          <div className="text-[11.5px] leading-4 text-fg-3">
+        {(facts.length > 0 || blocked || !!stale) && (
+          <div className="flex flex-wrap items-center gap-x-1.5 gap-y-1 text-[11.5px] leading-4 text-fg-3">
+            {blocked && (
+              <span className="shrink-0" title={t.blockedHint}>
+                <Pill tone="err">{t.blocked}</Pill>
+              </span>
+            )}
+            {stale && (
+              <span className="shrink-0" title={stale}>
+                <Pill tone="warn">{t.stale}</Pill>
+              </span>
+            )}
             {facts.map((fact, i) => (
               // Each fact wraps as a whole ("2 次重置券" never splits).
               <React.Fragment key={fact}>
-                {i > 0 && " · "}
+                {i > 0 && <span aria-hidden="true">·</span>}
                 <span className="whitespace-nowrap">{fact}</span>
               </React.Fragment>
             ))}
