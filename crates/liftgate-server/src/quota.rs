@@ -59,13 +59,14 @@ pub async fn read_quota_report(
         let probe = build_probe(driver, &profile, proxy.as_ref(), &ctx, |k| {
             std::env::var(k).ok()
         });
+        let revision = launch_revision(&profile, proxy.as_ref());
         let registry = Arc::clone(&registry);
         reads.spawn(async move {
             let reading = registry
                 .quota_cache()
                 .read(profile.id.as_str(), driver, probe, force)
                 .await;
-            (index, provider_quota(&profile, reading))
+            (index, provider_quota(&profile, revision, reading))
         });
     }
 
@@ -82,7 +83,11 @@ pub async fn read_quota_report(
     }
 }
 
-fn provider_quota(profile: &ProviderProfileConfig, reading: QuotaReading) -> ProviderQuota {
+fn provider_quota(
+    profile: &ProviderProfileConfig,
+    launch_revision: String,
+    reading: QuotaReading,
+) -> ProviderQuota {
     let (snapshot, error, fetched_at_unix_ms) = match reading.outcome {
         Ok(snapshot) => (Some(snapshot), None, reading.fetched_at_unix_ms),
         // A passing failure keeps the probe's last good answer, dated when it was read.
@@ -107,7 +112,7 @@ fn provider_quota(profile: &ProviderProfileConfig, reading: QuotaReading) -> Pro
             profile.display_name.clone()
         },
         driver: profile.driver,
-        launch_revision: Some(launch_revision(profile)),
+        launch_revision: Some(launch_revision),
         fetched_at_unix_ms,
         cached: reading.cached,
         snapshot,

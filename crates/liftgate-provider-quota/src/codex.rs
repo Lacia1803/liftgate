@@ -31,6 +31,9 @@ struct Account {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RateLimitsResponse {
+    /// Whether the backend lets the account use its included plan usage; `null` is unknown.
+    #[serde(default)]
+    ordinary_usage_allowed: Option<bool>,
     #[serde(default)]
     rate_limits: Option<RateLimitSnapshot>,
     #[serde(default)]
@@ -55,6 +58,9 @@ struct RateLimitSnapshot {
     /// A spend limit the workspace set for this member.
     #[serde(default)]
     individual_limit: Option<SpendLimit>,
+    /// The backend's own verdict on that spend control; `null` is unknown.
+    #[serde(default)]
+    spend_control_reached: Option<bool>,
     #[serde(default)]
     plan_type: Option<String>,
 }
@@ -135,6 +141,11 @@ pub fn parse_codex_rate_limits(
     };
 
     let plan = plan.or_else(|| snapshots.iter().find_map(|(_, s)| s.plan_type.clone()));
+    // Only an explicit verdict blocks; a missing one says nothing either way.
+    let blocked = parsed.ordinary_usage_allowed == Some(false)
+        || snapshots
+            .iter()
+            .any(|(_, s)| s.spend_control_reached == Some(true));
     let mut credits = snapshots
         .iter()
         .filter_map(|(_, s)| s.credits.as_ref())
@@ -171,7 +182,11 @@ pub fn parse_codex_rate_limits(
             let meters = [("primary", snap.primary), ("secondary", snap.secondary)]
                 .into_iter()
                 .filter_map(|(slot, window)| window.map(|w| meter_from(slot, &w)))
-                .chain(snap.individual_limit.as_ref().and_then(spend_meter))
+                .chain(
+                    snap.individual_limit
+                        .as_ref()
+                        .and_then(|limit| spend_meter(limit, snap.spend_control_reached)),
+                )
                 .collect();
             QuotaGroup {
                 id,
@@ -187,20 +202,22 @@ pub fn parse_codex_rate_limits(
         note: None,
         groups,
         credits,
+        blocked,
     })
 }
 
 /// The member's spend limit: no fixed window, only a share left and a reset. Skipped when
-/// the share is not reported.
-fn spend_meter(limit: &SpendLimit) -> Option<QuotaMeter> {
+/// the share is not reported; used up when the backend says the control is reached.
+fn spend_meter(limit: &SpendLimit, reached: Option<bool>) -> Option<QuotaMeter> {
     let remaining = RemainingFraction::saturating(limit.remaining_percent? / 100.0);
+    let exhausted = reached == Some(true) || remaining == Some(RemainingFraction::EMPTY);
     Some(QuotaMeter {
         id: "individual".to_owned(),
         label: Some("Individual limit".to_owned()),
         window_mins: None,
         remaining,
         resets_at_unix_ms: unix_ms(limit.resets_at),
-        status: if remaining == Some(RemainingFraction::EMPTY) {
+        status: if exhausted {
             MeterStatus::Exhausted
         } else {
             MeterStatus::Active
@@ -276,6 +293,37 @@ mod tests {
         assert_eq!(meter.window_mins, None);
         assert_eq!(meter.status, MeterStatus::Exhausted);
         assert_eq!(meter.resets_at_unix_ms, Some(1_796_116_048_000));
+        assert!(!snap.blocked, "no verdict is no block");
+    }
+
+    #[test]
+    fn explicit_blocks_are_kept_and_missing_ones_are_unknown() {
+        // Plenty left in the window, yet the backend refuses ordinary usage.
+        let window = json!({"primary": {"usedPercent": 10, "windowDurationMins": 300}});
+        let blocked = parse_codex_rate_limits(
+            json!({"ordinaryUsageAllowed": false, "rateLimits": window}),
+            None,
+        )
+        .unwrap();
+        assert!(blocked.blocked);
+        let spend = parse_codex_rate_limits(
+            json!({"rateLimitsByLimitId": {"codex": {
+                "individualLimit": {"limit": "100", "used": "40", "remainingPercent": 60, "resetsAt": 1796116048},
+                "spendControlReached": true
+            }}}),
+            None,
+        )
+        .unwrap();
+        assert!(spend.blocked);
+        assert_eq!(spend.groups[0].meters[0].status, MeterStatus::Exhausted);
+        for unknown in [json!(null), json!(true)] {
+            let open = parse_codex_rate_limits(
+                json!({"ordinaryUsageAllowed": unknown, "rateLimits": window}),
+                None,
+            )
+            .unwrap();
+            assert!(!open.blocked);
+        }
     }
 
     #[test]

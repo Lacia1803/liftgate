@@ -1107,6 +1107,8 @@ export interface QuotaSnapshot {
   note?: string | null;
   groups: QuotaGroup[];
   credits?: QuotaCredits | null;
+  /** The provider says plan usage is blocked right now, whatever the meters show. */
+  blocked?: boolean;
 }
 
 export type QuotaFailureKind =

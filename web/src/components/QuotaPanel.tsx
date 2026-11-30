@@ -183,16 +183,16 @@ function useProviderQuotas(targets: readonly Target[], gatewayVersion: string) {
               if (quota?.launch_revision && revision && quota.launch_revision !== revision) {
                 // Read with a profile this snapshot does not show: a new snapshot reads again,
                 // and so does a recheck shortly after, in case the profile changed back.
+                // What was shown may be the old profile's: it goes at once, on screen and in memory.
                 const misses = (mismatched.current.get(id) ?? 0) + 1;
                 mismatched.current.set(id, misses);
-                if (misses <= MAX_RECHECKS) {
-                  setRecheck((n) => n + 1);
-                } else {
-                  setRows((prev) => ({
-                    ...prev,
-                    [id]: { account, quota: null, stale: null, requestError: null, absent: false, changed: true },
-                  }));
-                }
+                memory.delete(id);
+                const changed = misses > MAX_RECHECKS;
+                setRows((prev) => ({
+                  ...prev,
+                  [id]: { account, quota: null, stale: null, requestError: null, absent: false, changed },
+                }));
+                if (!changed) setRecheck((n) => n + 1);
                 return;
               }
               mismatched.current.delete(id);
@@ -303,57 +303,72 @@ interface UnreadTurns {
   last: number;
 }
 
+/** Turn bookkeeping per gateway client, kept across panel mounts. */
+interface ClientTurns {
+  /** Calls per provider when last seen; `null` before the client's first usage. */
+  calls: Map<string, string> | null;
+  unread: Map<string, UnreadTurns>;
+  lastRead: Map<string, number>;
+}
+
+const turnsPerClient = new WeakMap<GatewayClient, ClientTurns>();
+
+function turnsOf(client: GatewayClient): ClientTurns {
+  let turns = turnsPerClient.get(client);
+  if (!turns) {
+    turns = { calls: null, unread: new Map(), lastRead: new Map() };
+    turnsPerClient.set(client, turns);
+  }
+  return turns;
+}
+
 /**
  * Reads a provider again after turns on it finish (its call count moves), so a balance never
  * stays at its pre-turn value while the other CLIs are left alone. Each provider is read
  * `TURN_GRACE` after its newest turn, at most once per `TURN_REFRESH`, and no later than
  * `TURN_REFRESH` after its oldest unread turn while turns keep coming. A turn too recent for
- * the read that fires stays unread for the next one.
+ * the read that fires stays unread for the next one. The bookkeeping outlives the panel, so
+ * turns that finish while another view is open are read when the panel comes back.
  */
 function useRefreshAfterTurns(calls: string | null, refresh: (ids: ReadonlySet<string>) => void): void {
   const { client } = useGateway();
-  const seen = useRef<{ client: GatewayClient; calls: Map<string, string> } | null>(null);
-  const unread = useRef(new Map<string, UnreadTurns>());
-  const lastRead = useRef(new Map<string, number>());
   const [rearm, setRearm] = useState(0);
   useEffect(() => {
     if (calls === null) return;
-    const before = seen.current;
+    const turns = turnsOf(client);
+    const before = turns.calls;
     const counts = parseCalls(calls);
-    seen.current = { client, calls: counts };
+    turns.calls = counts;
     // The first usage of a client is where it starts, not a finished turn.
-    if (before?.client !== client) {
-      unread.current = new Map();
-      lastRead.current = new Map();
-      return;
-    }
+    if (before === null) return;
     const now = Date.now();
     let moved = false;
     for (const [id, count] of counts) {
-      if (before.calls.get(id) === count) continue;
-      unread.current.set(id, { first: unread.current.get(id)?.first ?? now, last: now });
+      if (before.get(id) === count) continue;
+      turns.unread.set(id, { first: turns.unread.get(id)?.first ?? now, last: now });
       moved = true;
     }
     if (moved) setRearm((n) => n + 1);
   }, [client, calls]);
   useEffect(() => {
-    if (unread.current.size === 0) return;
+    const { unread, lastRead } = turnsOf(client);
+    if (unread.size === 0) return;
     const dueAt = (id: string, turns: UnreadTurns) =>
       Math.max(
-        (lastRead.current.get(id) ?? 0) + TURN_REFRESH,
+        (lastRead.get(id) ?? 0) + TURN_REFRESH,
         Math.min(turns.last + TURN_GRACE, turns.first + TURN_REFRESH),
       );
-    const next = Math.min(...[...unread.current].map(([id, turns]) => dueAt(id, turns)));
+    const next = Math.min(...[...unread].map(([id, turns]) => dueAt(id, turns)));
     const timer = window.setTimeout(
       () => {
         const now = Date.now();
         const ids = new Set<string>();
-        for (const [id, turns] of unread.current) {
+        for (const [id, turns] of unread) {
           if (dueAt(id, turns) > now) continue;
           ids.add(id);
-          lastRead.current.set(id, now);
-          if (turns.last + TURN_GRACE <= now) unread.current.delete(id);
-          else unread.current.set(id, { first: now, last: turns.last });
+          lastRead.set(id, now);
+          if (turns.last + TURN_GRACE <= now) unread.delete(id);
+          else unread.set(id, { first: now, last: turns.last });
         }
         if (ids.size > 0) refresh(ids);
         setRearm((n) => n + 1);
@@ -361,7 +376,7 @@ function useRefreshAfterTurns(calls: string | null, refresh: (ids: ReadonlySet<s
       Math.max(0, next - Date.now()),
     );
     return () => window.clearTimeout(timer);
-  }, [rearm, refresh]);
+  }, [client, rearm, refresh]);
 }
 
 /** Grace after a window resets before reading it again, so the CLI already reports the refill. */
@@ -425,12 +440,14 @@ function windowLabel(meter: QuotaMeter, t: QuotaText): string {
   if (mins === 300) return t.window.h5;
   if (mins === 1440) return t.window.daily;
   if (mins === 10_080) return t.window.weekly;
-  if (mins >= 40_320 && mins <= 44_640) return t.window.monthly;
+  if (mins >= 40_320 && mins <= 44_640 && mins % 1440 === 0) return t.window.monthly;
   if (mins > 0 && mins % 1440 === 0) return t.window.days(mins / 1440);
   if (mins > 0 && mins % 60 === 0) return t.window.hours(mins / 60);
   if (mins > 0) return t.window.minutes(mins);
   // Codex: a spend limit the workspace set for this member, with no fixed window.
   if (meter.id === "individual") return t.window.individual;
+  // Grok: usage billed past the plan, up to the spend cap.
+  if (meter.id === "on_demand") return t.window.onDemand;
   return meter.label?.trim() || t.window.period;
 }
 
@@ -546,6 +563,9 @@ function ProviderRow({ id, row, now, t }: { id: string; row: Row | undefined; no
     credits?.reset_credits ? t.resetCredits(credits.reset_credits) : null,
   ].filter((fact): fact is string => !!fact);
   const groups = snap?.groups.filter((g) => g.meters.length > 0) ?? [];
+  // A block the meters already explain (a used-up window) needs no second mark.
+  const blocked =
+    !!snap?.blocked && !groups.some((g) => g.meters.some((meter) => meterTone(meter) === "err"));
   // A failed re-read keeps the account's last good answer on screen, marked as not current:
   // the gateway's own (snapshot plus a passing error) or the last one it sent.
   const stale = row?.stale ?? (snap && quota?.error ? quota.error.message : null);
@@ -598,6 +618,11 @@ function ProviderRow({ id, row, now, t }: { id: string; row: Row | undefined; no
       <div className={PROVIDER_HEAD} title={snap?.note ?? undefined}>
         <div className={cn(LINE_H, "flex min-w-0 items-center overflow-hidden")}>
           <ProviderBadge id={id} />
+          {blocked && (
+            <span className="ml-2 shrink-0" title={t.blockedHint}>
+              <Pill tone="err">{t.blocked}</Pill>
+            </span>
+          )}
           {stale && (
             <span className="ml-2 shrink-0" title={stale}>
               <Pill tone="warn">{t.stale}</Pill>

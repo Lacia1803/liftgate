@@ -118,6 +118,7 @@ fn snapshot_from(data: UsageData) -> QuotaSnapshot {
         note: non_empty(data.description),
         groups: data.groups.into_iter().map(group_from).collect(),
         credits: None,
+        blocked: false,
     }
 }
 

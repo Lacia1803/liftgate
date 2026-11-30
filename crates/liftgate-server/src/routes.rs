@@ -360,7 +360,7 @@ pub fn build_router<B: AcpBackend>(state: AppState<B>) -> Router {
             post(handle_set_context_capture::<B>),
         )
         .route("/api/telemetry/usage", get(handle_get_usage::<B>))
-        .route("/api/telemetry/quota", get(handle_get_quota::<B>))
+        .route(QUOTA_PATH, get(handle_get_quota::<B>))
         .route(
             "/api/telemetry/usage/series",
             get(handle_get_usage_series::<B>),
@@ -414,6 +414,7 @@ pub fn build_router<B: AcpBackend>(state: AppState<B>) -> Router {
     control_routes
         .merge(turn_routes)
         .layer(middleware::from_fn(cors_middleware))
+        .layer(middleware::from_fn(no_store_for_quota))
         .with_state(state)
 }
 
@@ -5103,20 +5104,7 @@ async fn handle_set_cache_config<B: AcpBackend>(
 /// `GET /api/telemetry/quota[?provider=<id>][&refresh=1]`: plan quota of every enabled
 /// stateful provider, read through its official CLI. Per-provider failures are reported inside
 /// the body, so the endpoint answers `200` whenever the request itself is valid.
-/// Every answer of the quota route, refusals included, is `Cache-Control: no-store`: account
-/// data and the guards' verdicts must never come from an HTTP cache.
 async fn handle_get_quota<B: AcpBackend>(
-    state: State<AppState<B>>,
-    headers: HeaderMap,
-    uri: Uri,
-) -> Response {
-    let mut resp = quota_response(state, headers, uri).await;
-    resp.headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    resp
-}
-
-async fn quota_response<B: AcpBackend>(
     State(state): State<AppState<B>>,
     headers: HeaderMap,
     uri: Uri,
@@ -5755,6 +5743,22 @@ fn ui_file(mime: &'static str, body: Bytes) -> Response {
         .into_response()
 }
 
+/// Path of the plan-quota endpoint.
+const QUOTA_PATH: &str = "/api/telemetry/quota";
+
+/// Every response on the quota path (answers, refusals, `405`s and CORS preflights alike) is
+/// `Cache-Control: no-store`: account data and the guards' verdicts must never come from an
+/// HTTP cache. Outermost, so nothing answers around it.
+async fn no_store_for_quota(req: Request, next: Next) -> Response {
+    let quota = req.uri().path() == QUOTA_PATH;
+    let mut resp = next.run(req).await;
+    if quota {
+        resp.headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
+    resp
+}
+
 async fn cors_middleware(req: Request, next: Next) -> Response {
     let requested_headers = req
         .headers()
@@ -5950,11 +5954,30 @@ fn dashboard_origin_ok(headers: &HeaderMap, api_key_configured: bool) -> bool {
             Some(_) => host_trusted,
         };
     };
-    let origin_authority = origin.split_once("://").map_or("", |(_, rest)| rest);
+    let (scheme, origin_authority) = origin.split_once("://").unwrap_or(("", ""));
+    // Loopback pages may use a loopback gateway on any port and scheme.
     if is_loopback_host(&authority_host(origin_authority)) && is_loopback_host(&host_name) {
         return true;
     }
-    origin_authority.eq_ignore_ascii_case(host) && host_trusted
+    if !origin_authority.eq_ignore_ascii_case(host) {
+        return false;
+    }
+    if api_key_configured {
+        return true;
+    }
+    // Keyless, only the gateway's own origin is the dashboard. The gateway serves plain HTTP,
+    // and an explicit port pins the listener: without one, `http://ip` (port 80) and
+    // `https://ip` (port 443, a TLS proxy in front) share an authority but are two origins.
+    scheme.eq_ignore_ascii_case("http") && has_explicit_port(host) && host_trusted
+}
+
+/// Whether `authority` (`host:port`, `[v6]:port`) names its port.
+fn has_explicit_port(authority: &str) -> bool {
+    authority.rsplit_once(':').is_some_and(|(host, port)| {
+        !port.is_empty()
+            && port.bytes().all(|b| b.is_ascii_digit())
+            && (!host.starts_with('[') || host.ends_with(']'))
+    })
 }
 
 /// The lowercase host of an `authority` (`host[:port]`, IPv6 without brackets).

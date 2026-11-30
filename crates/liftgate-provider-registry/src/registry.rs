@@ -614,7 +614,7 @@ impl ProviderRegistry {
                     fast_model: p.fast_model.as_ref().map(|m| m.as_str().to_owned()),
                     title_model: p.title_model.as_ref().map(|m| m.as_str().to_owned()),
                     spill_enabled: caps.effective_spill_limit(eff_opt).is_some(),
-                    launch_revision: Some(launch_revision(p)),
+                    launch_revision: Some(launch_revision(p, guard.effective_proxy(p).as_ref())),
                 }
             })
             .collect();
@@ -751,16 +751,19 @@ fn persist<T: Serialize>(write: Option<(PathBuf, T)>) -> Result<(), ProviderRegi
 /// Key of [`launch_revision`], random per gateway process.
 static LAUNCH_REVISION_KEY: LazyLock<RandomState> = LazyLock::new(RandomState::new);
 
-/// Opaque revision of the settings that decide which account `profile` signs in to. A keyed
-/// hash, so dashboards can notice a change without learning the command line behind it.
+/// Opaque revision of the settings that decide which account `profile` signs in to and how
+/// its CLI is reached (driver, command, arguments, credential source, endpoint and the
+/// effective `proxy`). A keyed hash, so dashboards can notice a change without learning the
+/// command line or proxy behind it.
 #[must_use]
-pub fn launch_revision(profile: &ProviderProfileConfig) -> String {
+pub fn launch_revision(profile: &ProviderProfileConfig, proxy: Option<&ProxyUrl>) -> String {
     let revision = LAUNCH_REVISION_KEY.hash_one((
         profile.driver,
         &profile.command,
         &profile.command_args,
         profile.auth.summary_label(),
         &profile.endpoint,
+        proxy,
     ));
     format!("{revision:016x}")
 }
@@ -831,6 +834,20 @@ mod tests {
             ..ProviderRegistryConfig::default()
         };
         ProviderRegistry::in_memory(cfg, None)
+    }
+
+    #[test]
+    fn launch_revision_tracks_the_proxy_without_revealing_it() {
+        let profile = ProviderProfileConfig::builtin(
+            ProviderId::try_new("codex-app-server").unwrap(),
+            ProviderDriverKind::CodexAppServer,
+        );
+        let proxy = ProxyUrl::try_new("http://user:secret@10.0.0.1:7890").unwrap();
+        let direct = launch_revision(&profile, None);
+        let proxied = launch_revision(&profile, Some(&proxy));
+        assert_ne!(direct, proxied, "a proxy-only edit changes the revision");
+        assert_eq!(direct, launch_revision(&profile, None));
+        assert!(!proxied.contains("secret") && !proxied.contains("10.0.0.1"));
     }
 
     #[test]

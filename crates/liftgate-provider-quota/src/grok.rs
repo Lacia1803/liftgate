@@ -133,6 +133,7 @@ pub fn parse_grok_billing(result: Value) -> Result<QuotaSnapshot, QuotaError> {
             meters,
         }],
         credits: None,
+        blocked: false,
     })
 }
 

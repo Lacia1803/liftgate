@@ -143,6 +143,11 @@ pub struct QuotaSnapshot {
     pub groups: Vec<QuotaGroup>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credits: Option<QuotaCredits>,
+    /// The provider says plan usage is blocked right now, whatever the meters show (Codex
+    /// `ordinaryUsageAllowed: false`, a workspace out of credits, a reached spend control).
+    /// `false` when it says nothing: unknown, not "usable".
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub blocked: bool,
 }
 
 /// Why a provider's quota could not be read. Stable tags for API clients.

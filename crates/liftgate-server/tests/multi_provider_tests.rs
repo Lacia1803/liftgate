@@ -3796,6 +3796,27 @@ echo '{"status":"SUCCESS","command":{"data":{"groups":[{"name":"Gemini Models","
         assert_eq!(get(uri).await.0, StatusCode::BAD_REQUEST, "{uri}");
     }
 
+    // Responses the handler never sees (a wrong method, a CORS preflight) are uncacheable too.
+    for (method, status) in [
+        ("POST", StatusCode::METHOD_NOT_ALLOWED),
+        ("OPTIONS", StatusCode::NO_CONTENT),
+    ] {
+        let resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri("/api/telemetry/quota")
+                    .header("host", "127.0.0.1:8787")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), status, "{method}");
+        assert_eq!(resp.headers()["cache-control"], "no-store", "{method}");
+    }
+
     // A keyed gateway refuses a request without its key, also uncacheably.
     let keyed = build_router(AppState {
         config: GatewayRuntimeConfig {
@@ -3861,6 +3882,13 @@ echo '{"status":"SUCCESS","command":{"data":{"groups":[{"name":"Gemini Models","
                 ("host", "192.168.1.5:8787"),
                 ("sec-fetch-site", "same-site"),
             ][..],
+            // Same authority, another scheme: not the plain-HTTP gateway's own origin.
+            &[
+                ("host", "192.168.1.5:8787"),
+                ("origin", "https://192.168.1.5:8787"),
+            ][..],
+            // Without a port, `http://ip` (80) and `https://ip` (443) share an authority.
+            &[("host", "192.168.1.5"), ("origin", "http://192.168.1.5")][..],
         ] {
             assert_eq!(
                 browser(uri, headers).await,
@@ -3886,6 +3914,11 @@ echo '{"status":"SUCCESS","command":{"data":{"groups":[{"name":"Gemini Models","
         &[
             ("host", "192.168.1.5:8787"),
             ("sec-fetch-site", "same-origin"),
+        ][..],
+        // A CORS request from the gateway's own plain-HTTP LAN origin.
+        &[
+            ("host", "192.168.1.5:8787"),
+            ("origin", "http://192.168.1.5:8787"),
         ][..],
     ] {
         assert_eq!(
