@@ -8,7 +8,7 @@ use liftgate_types::quota::{
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::{error::QuotaError, probe::AccountTag};
+use crate::error::QuotaError;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -17,8 +17,6 @@ struct AccountResponse {
     account: Option<Account>,
     #[serde(default)]
     requires_openai_auth: bool,
-    #[serde(default)]
-    user_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -28,10 +26,6 @@ struct Account {
     kind: String,
     #[serde(default)]
     plan_type: Option<String>,
-    #[serde(default)]
-    email: Option<String>,
-    #[serde(default)]
-    workspace_name: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -58,6 +52,9 @@ struct RateLimitSnapshot {
     secondary: Option<RateLimitWindow>,
     #[serde(default)]
     credits: Option<Credits>,
+    /// A spend limit the workspace set for this member.
+    #[serde(default)]
+    individual_limit: Option<SpendLimit>,
     #[serde(default)]
     plan_type: Option<String>,
 }
@@ -68,6 +65,15 @@ struct RateLimitWindow {
     used_percent: f64,
     #[serde(default)]
     window_duration_mins: Option<u64>,
+    #[serde(default)]
+    resets_at: Option<i64>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SpendLimit {
+    #[serde(default)]
+    remaining_percent: Option<f64>,
     #[serde(default)]
     resets_at: Option<i64>,
 }
@@ -90,52 +96,26 @@ struct ResetCredits {
     available_count: i64,
 }
 
-/// The ChatGPT sign-in `account/read` reports.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CodexAccount {
-    /// Plan tier (`plus`, `pro`, …).
-    pub plan: Option<String>,
-    /// Which user, workspace and plan it is, when the CLI names them.
-    pub tag: Option<AccountTag>,
-}
-
 /// Checks that the CLI is signed in to ChatGPT, the only login with plan windows (API keys,
-/// Amazon Bedrock and Vertex AI bill per use).
-pub fn parse_codex_account(result: Value) -> Result<CodexAccount, QuotaError> {
+/// Amazon Bedrock and Vertex AI bill per use); returns the plan tier.
+pub fn parse_codex_account(result: Value) -> Result<Option<String>, QuotaError> {
     let parsed: AccountResponse = serde_json::from_value(result)
         .map_err(|e| QuotaError::malformed("`account/read` result", &e))?;
-    let account = match parsed.account {
-        None if parsed.requires_openai_auth => return Err(QuotaError::SignedOut),
-        None => {
-            return Err(QuotaError::Unsupported {
-                reason: "this Codex setup has no OpenAI account",
-            });
-        }
-        Some(account) if account.kind.eq_ignore_ascii_case("chatgpt") => account,
+    match parsed.account {
+        None if parsed.requires_openai_auth => Err(QuotaError::SignedOut),
+        None => Err(QuotaError::Unsupported {
+            reason: "this Codex setup has no OpenAI account",
+        }),
+        Some(account) if account.kind.eq_ignore_ascii_case("chatgpt") => Ok(account.plan_type),
         Some(account) if account.kind.eq_ignore_ascii_case("apiKey") => {
-            return Err(QuotaError::Unsupported {
+            Err(QuotaError::Unsupported {
                 reason: "API-key logins have no plan quota",
-            });
+            })
         }
-        Some(_) => {
-            return Err(QuotaError::Unsupported {
-                reason: "this Codex login has no plan quota",
-            });
-        }
-    };
-    let named = parsed.user_id.is_some() || account.email.is_some();
-    let tag = named.then(|| {
-        AccountTag::of((
-            &parsed.user_id,
-            &account.email,
-            &account.workspace_name,
-            &account.plan_type,
-        ))
-    });
-    Ok(CodexAccount {
-        plan: account.plan_type,
-        tag,
-    })
+        Some(_) => Err(QuotaError::Unsupported {
+            reason: "this Codex login has no plan quota",
+        }),
+    }
 }
 
 /// Converts `account/rateLimits/read` into one group per metered limit id.
@@ -191,6 +171,7 @@ pub fn parse_codex_rate_limits(
             let meters = [("primary", snap.primary), ("secondary", snap.secondary)]
                 .into_iter()
                 .filter_map(|(slot, window)| window.map(|w| meter_from(slot, &w)))
+                .chain(snap.individual_limit.as_ref().and_then(spend_meter))
                 .collect();
             QuotaGroup {
                 id,
@@ -209,6 +190,33 @@ pub fn parse_codex_rate_limits(
     })
 }
 
+/// The member's spend limit: no fixed window, only a share left and a reset. Skipped when
+/// the share is not reported.
+fn spend_meter(limit: &SpendLimit) -> Option<QuotaMeter> {
+    let remaining = RemainingFraction::saturating(limit.remaining_percent? / 100.0);
+    Some(QuotaMeter {
+        id: "individual".to_owned(),
+        label: Some("Individual limit".to_owned()),
+        window_mins: None,
+        remaining,
+        resets_at_unix_ms: unix_ms(limit.resets_at),
+        status: if remaining == Some(RemainingFraction::EMPTY) {
+            MeterStatus::Exhausted
+        } else {
+            MeterStatus::Active
+        },
+        note: None,
+    })
+}
+
+/// Seconds since the epoch as unix ms; zero or negative means none.
+fn unix_ms(seconds: Option<i64>) -> Option<u64> {
+    seconds
+        .filter(|&s| s > 0)
+        .and_then(|s| u64::try_from(s).ok())
+        .and_then(|s| s.checked_mul(1000))
+}
+
 fn meter_from(slot: &str, window: &RateLimitWindow) -> QuotaMeter {
     let remaining = RemainingFraction::from_used_percent(window.used_percent);
     QuotaMeter {
@@ -219,11 +227,7 @@ fn meter_from(slot: &str, window: &RateLimitWindow) -> QuotaMeter {
             .and_then(|m| u32::try_from(m).ok())
             .filter(|&m| m > 0),
         remaining,
-        resets_at_unix_ms: window
-            .resets_at
-            .filter(|&s| s > 0)
-            .and_then(|s| u64::try_from(s).ok())
-            .and_then(|s| s.checked_mul(1000)),
+        resets_at_unix_ms: unix_ms(window.resets_at),
         status: if remaining == Some(RemainingFraction::EMPTY) {
             MeterStatus::Exhausted
         } else {
@@ -241,12 +245,11 @@ mod tests {
 
     #[test]
     fn account_gate() {
-        let account = parse_codex_account(
-            json!({"account": {"type": "chatgpt", "planType": "pro"}, "requiresOpenaiAuth": true}),
+        let plan = parse_codex_account(
+            json!({"account": {"type": "chatgpt", "email": "a@example.com", "planType": "pro"}, "requiresOpenaiAuth": true}),
         )
         .unwrap();
-        assert_eq!(account.plan.as_deref(), Some("pro"));
-        assert_eq!(account.tag, None, "an unnamed account has no tag");
+        assert_eq!(plan.as_deref(), Some("pro"));
         let signed_out =
             parse_codex_account(json!({"account": null, "requiresOpenaiAuth": true})).unwrap_err();
         assert_eq!(signed_out.kind(), QuotaFailureKind::SignedOut);
@@ -259,23 +262,20 @@ mod tests {
     }
 
     #[test]
-    fn named_accounts_get_tags_that_tell_them_apart() {
-        let tag = |user: &str, email: &str, workspace: Option<&str>| {
-            parse_codex_account(json!({
-                "account": {"type": "chatgpt", "email": email, "planType": "pro", "workspaceName": workspace},
-                "requiresOpenaiAuth": true,
-                "userId": user,
-            }))
-            .unwrap()
-            .tag
-            .unwrap()
-        };
-        let a = tag("user-a", "a@example.com", None);
-        assert_eq!(a, tag("user-a", "a@example.com", None));
-        assert_ne!(a, tag("user-b", "b@example.com", None));
-        assert_ne!(a, tag("user-a", "a@example.com", Some("Team")));
-        // The tag hides who it is.
-        assert_eq!(format!("{a:?}"), "AccountTag(..)");
+    fn reads_a_member_spend_limit_alone() {
+        let snap = parse_codex_rate_limits(
+            json!({"rateLimitsByLimitId": {"codex": {
+                "limitId": "codex",
+                "individualLimit": {"limit": "100", "used": "100", "remainingPercent": 0, "resetsAt": 1796116048}
+            }}}),
+            None,
+        )
+        .unwrap();
+        let meter = &snap.groups[0].meters[0];
+        assert_eq!(meter.id, "individual");
+        assert_eq!(meter.window_mins, None);
+        assert_eq!(meter.status, MeterStatus::Exhausted);
+        assert_eq!(meter.resets_at_unix_ms, Some(1_796_116_048_000));
     }
 
     #[test]

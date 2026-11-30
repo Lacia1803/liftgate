@@ -3278,6 +3278,12 @@ async fn serves_embedded_ui_assets_and_enforces_admin_shutdown_token() {
         root_resp.headers().get("content-type").unwrap(),
         "text/html; charset=utf-8"
     );
+    // Only the dashboard's own origin may frame it.
+    assert_eq!(
+        root_resp.headers()["content-security-policy"],
+        "frame-ancestors 'self'"
+    );
+    assert_eq!(root_resp.headers()["x-frame-options"], "SAMEORIGIN");
 
     let js_resp = app
         .clone()

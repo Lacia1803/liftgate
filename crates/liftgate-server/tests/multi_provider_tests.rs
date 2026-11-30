@@ -3672,7 +3672,7 @@ echo '{"status":"SUCCESS","command":{"data":{"groups":[{"name":"Gemini Models","
     let telemetry = Arc::new(TelemetryHub::new());
     telemetry.set_provider_registry(Arc::new(ProviderRuntimeRegistry::in_memory(reg_cfg, None)));
     let limits = GatewayLimits::default();
-    let router = build_router(AppState {
+    let state = AppState {
         backend: Arc::new(FakeAgyBackend(fake_agy)),
         pool: Arc::new(SessionPool::new(limits)),
         telemetry,
@@ -3692,7 +3692,8 @@ echo '{"status":"SUCCESS","command":{"data":{"groups":[{"name":"Gemini Models","
         ui_dist_dir: None,
         embedded_ui: &[],
         admin_shutdown: None,
-    });
+    };
+    let router = build_router(state.clone());
     let get = |uri: &'static str| {
         let router = router.clone();
         async move {
@@ -3707,9 +3708,13 @@ echo '{"status":"SUCCESS","command":{"data":{"groups":[{"name":"Gemini Models","
                 .await
                 .unwrap();
             let status = resp.status();
-            if status == StatusCode::OK && uri.starts_with("/api/telemetry/quota") {
-                // Account data: never reused by an HTTP cache past the guards.
-                assert_eq!(resp.headers()["cache-control"], "no-store", "{uri}");
+            if uri.starts_with("/api/telemetry/quota") {
+                // Account data and refusals alike: never reused by an HTTP cache.
+                assert_eq!(
+                    resp.headers()["cache-control"],
+                    "no-store",
+                    "{uri} {status}"
+                );
             }
             let body = to_bytes(resp.into_body(), 1 << 20).await.unwrap();
             (status, serde_json::from_slice::<Value>(&body).unwrap())
@@ -3782,8 +3787,35 @@ echo '{"status":"SUCCESS","command":{"data":{"groups":[{"name":"Gemini Models","
     let (_, forced) = get("/api/telemetry/quota?provider=grok-acp&refresh=1").await;
     assert_eq!(forced["providers"][0]["cached"], true);
 
-    let (status, _) = get("/api/telemetry/quota?provider=bad%20id").await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
+    for uri in [
+        "/api/telemetry/quota?provider=bad%20id",
+        // An empty filter is no filter for "every provider".
+        "/api/telemetry/quota?provider=",
+        "/api/telemetry/quota?provider",
+    ] {
+        assert_eq!(get(uri).await.0, StatusCode::BAD_REQUEST, "{uri}");
+    }
+
+    // A keyed gateway refuses a request without its key, also uncacheably.
+    let keyed = build_router(AppState {
+        config: GatewayRuntimeConfig {
+            api_key: Some(Arc::from("quota-test-key")),
+            ..state.config.clone()
+        },
+        ..state.clone()
+    });
+    let refused = keyed
+        .oneshot(
+            Request::builder()
+                .uri("/api/telemetry/quota")
+                .header("host", "127.0.0.1:8787")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(refused.headers()["cache-control"], "no-store");
 
     // Browser requests must come from the dashboard, for plain reads and refreshes alike.
     let browser = |uri: &'static str, headers: &'static [(&'static str, &'static str)]| {
@@ -3793,11 +3825,16 @@ echo '{"status":"SUCCESS","command":{"data":{"groups":[{"name":"Gemini Models","
             for (name, value) in headers {
                 req = req.header(*name, *value);
             }
-            router
+            let resp = router
                 .oneshot(req.body(Body::empty()).unwrap())
                 .await
-                .unwrap()
-                .status()
+                .unwrap();
+            assert_eq!(
+                resp.headers()["cache-control"],
+                "no-store",
+                "{uri} {headers:?}"
+            );
+            resp.status()
         }
     };
     const LOOPBACK: (&str, &str) = ("host", "127.0.0.1:8787");
@@ -3819,6 +3856,11 @@ echo '{"status":"SUCCESS","command":{"data":{"groups":[{"name":"Gemini Models","
             // A cross-site `<img src>` to a LAN address over plain HTTP: no browser signal.
             &[("host", "192.168.1.5:8787")][..],
             &[("host", "192.168.1.5:8787"), ("x-liftgate-client", "")][..],
+            // A page on another port of the same LAN address is same-site, not same-origin.
+            &[
+                ("host", "192.168.1.5:8787"),
+                ("sec-fetch-site", "same-site"),
+            ][..],
         ] {
             assert_eq!(
                 browser(uri, headers).await,
@@ -3839,6 +3881,11 @@ echo '{"status":"SUCCESS","command":{"data":{"groups":[{"name":"Gemini Models","
         &[
             ("host", "192.168.1.5:8787"),
             ("x-liftgate-client", "dashboard"),
+        ][..],
+        // The dashboard served by the gateway on its LAN address, over HTTPS.
+        &[
+            ("host", "192.168.1.5:8787"),
+            ("sec-fetch-site", "same-origin"),
         ][..],
     ] {
         assert_eq!(

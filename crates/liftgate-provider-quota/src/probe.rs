@@ -2,9 +2,7 @@
 //! closed set of sources a provider driver maps to.
 
 use std::future::Future;
-use std::hash::{BuildHasher, Hash, RandomState};
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
 use std::time::Duration;
 
 use liftgate_provider_stateful::adapters::StatefulDialect;
@@ -65,25 +63,17 @@ pub struct QuotaProbe {
     pub limits: QuotaLimits,
 }
 
-/// Which account a CLI reported being signed in to, as an opaque tag: a hash keyed per gateway
-/// process, never shown or logged. It only tells two accounts apart, so a passing failure never
-/// stands in another account's last answer.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-pub struct AccountTag(u64);
-
-/// Key of [`AccountTag`], random per gateway process.
-static ACCOUNT_TAG_KEY: LazyLock<RandomState> = LazyLock::new(RandomState::new);
-
-impl AccountTag {
-    pub(crate) fn of(identity: impl Hash) -> Self {
-        Self(ACCOUNT_TAG_KEY.hash_one(identity))
-    }
-}
-
-impl std::fmt::Debug for AccountTag {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("AccountTag(..)")
-    }
+/// What a read has learned about the login it reads, which decides whether the last good answer
+/// may stand in when the read then fails.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LoginSeen {
+    /// Nothing about the login: a passing failure keeps the probe's last good answer.
+    #[default]
+    Unseen,
+    /// The CLI named its login without a stable id for the workspace it reads (Codex
+    /// `account/read`), so an earlier answer may belong to another account or workspace, and a
+    /// failure keeps none.
+    Unconfirmed,
 }
 
 /// Reads the remaining plan allowance of one provider account through its official CLI.
@@ -104,14 +94,14 @@ pub trait QuotaSource {
         &[]
     }
 
-    /// Reads the quota; `deadline` bounds every step of the read. A source whose CLI says which
-    /// account is signed in stores its tag in `account` as soon as it knows, so the tag
-    /// outlives a later failure or timeout.
+    /// Reads the quota; `deadline` bounds every step of the read. A source records in `login`
+    /// what the CLI said about its login as soon as it says it, so the record outlives a later
+    /// failure or timeout.
     fn read(
         &self,
         probe: &QuotaProbe,
         deadline: Instant,
-        account: &mut Option<AccountTag>,
+        login: &mut LoginSeen,
     ) -> impl Future<Output = Result<QuotaSnapshot, QuotaError>> + Send;
 }
 
@@ -123,15 +113,16 @@ pub async fn read_quota<S: QuotaSource + Sync>(
     probe: &QuotaProbe,
 ) -> Result<QuotaSnapshot, QuotaError> {
     let deadline = Instant::now() + probe.limits.timeout;
-    read_quota_until(source, probe, deadline, &mut None).await
+    read_quota_until(source, probe, deadline, &mut LoginSeen::default()).await
 }
 
-/// [`read_quota`] bounded by `deadline` instead, recording the account the CLI names.
+/// [`read_quota`] bounded by `deadline` instead, recording what the CLI says about its login.
+/// Nothing starts once `deadline` has passed.
 pub(crate) async fn read_quota_until<S: QuotaSource + Sync>(
     source: &S,
     probe: &QuotaProbe,
     deadline: Instant,
-    account: &mut Option<AccountTag>,
+    login: &mut LoginSeen,
 ) -> Result<QuotaSnapshot, QuotaError> {
     match probe.login {
         ProbeLogin::ApiKey => {
@@ -141,7 +132,13 @@ pub(crate) async fn read_quota_until<S: QuotaSource + Sync>(
         }
         ProbeLogin::Cli => {}
     }
-    let mut snapshot = timeout_at(deadline, source.read(probe, deadline, account))
+    // `timeout_at` polls the read before its deadline, and that first poll spawns the CLI.
+    if Instant::now() >= deadline {
+        return Err(QuotaError::Timeout {
+            after: probe.limits.timeout,
+        });
+    }
+    let mut snapshot = timeout_at(deadline, source.read(probe, deadline, login))
         .await
         .unwrap_or(Err(QuotaError::Timeout {
             after: probe.limits.timeout,
@@ -181,7 +178,7 @@ impl QuotaSource for AgyUsage {
         &self,
         probe: &QuotaProbe,
         deadline: Instant,
-        _account: &mut Option<AccountTag>,
+        _login: &mut LoginSeen,
     ) -> Result<QuotaSnapshot, QuotaError> {
         let out = run_one_shot(probe, deadline).await?;
         let parsed = parse_agy_usage(&String::from_utf8_lossy(&out.stdout));
@@ -215,7 +212,7 @@ impl QuotaSource for CodexRateLimits {
         &self,
         probe: &QuotaProbe,
         deadline: Instant,
-        account: &mut Option<AccountTag>,
+        login: &mut LoginSeen,
     ) -> Result<QuotaSnapshot, QuotaError> {
         let rpc = RpcSession::spawn(probe, deadline)?;
         let _: Value = rpc
@@ -225,15 +222,17 @@ impl QuotaSource for CodexRateLimits {
             )
             .await?;
         rpc.notify("initialized", json!({})).await?;
-        let signed_in = parse_codex_account(rpc.request("account/read", json!({})).await?)?;
-        *account = signed_in.tag;
+        let plan = parse_codex_account(rpc.request("account/read", json!({})).await?)?;
+        // `account/read` names the user but not the workspace (only its display name), and a
+        // switched workspace would show another allowance.
+        *login = LoginSeen::Unconfirmed;
         let limits = rpc
             .request(
                 "account/rateLimits/read",
                 json!({"excludeResetCreditDetails": true}),
             )
             .await?;
-        parse_codex_rate_limits(limits, signed_in.plan)
+        parse_codex_rate_limits(limits, plan)
     }
 }
 
@@ -255,7 +254,7 @@ impl QuotaSource for GrokBilling {
         &self,
         probe: &QuotaProbe,
         deadline: Instant,
-        _account: &mut Option<AccountTag>,
+        _login: &mut LoginSeen,
     ) -> Result<QuotaSnapshot, QuotaError> {
         let rpc = RpcSession::spawn(probe, deadline)?;
         let _: Value = rpc
@@ -340,12 +339,12 @@ impl QuotaSource for QuotaDriver {
         &self,
         probe: &QuotaProbe,
         deadline: Instant,
-        account: &mut Option<AccountTag>,
+        login: &mut LoginSeen,
     ) -> Result<QuotaSnapshot, QuotaError> {
         match self {
-            Self::Agy(s) => s.read(probe, deadline, account).await,
-            Self::Codex(s) => s.read(probe, deadline, account).await,
-            Self::Grok(s) => s.read(probe, deadline, account).await,
+            Self::Agy(s) => s.read(probe, deadline, login).await,
+            Self::Codex(s) => s.read(probe, deadline, login).await,
+            Self::Grok(s) => s.read(probe, deadline, login).await,
         }
     }
 }
@@ -506,6 +505,44 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.kind(), QuotaFailureKind::SignedOut);
+    }
+
+    #[tokio::test]
+    async fn a_read_past_its_deadline_starts_nothing() {
+        let p = probe("/definitely/not/a/liftgate-cli", &[]);
+        let err = read_quota_until(&AgyUsage, &p, Instant::now(), &mut LoginSeen::default())
+            .await
+            .unwrap_err();
+        // Spawning would have failed with "not installed" instead.
+        assert_eq!(err.kind(), QuotaFailureKind::Timeout);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn codex_marks_its_login_seen_once_account_read_answers() {
+        // Signed in, then the rate-limit read fails: the answer cannot be pinned to a workspace.
+        let codex = r#"read -r a; echo '{"id":1,"result":{}}'; read -r b; read -r c; echo '{"id":2,"result":{"account":{"type":"chatgpt","email":"a@example.com","planType":"pro"},"requiresOpenaiAuth":true}}'; read -r d; echo '{"id":3,"error":{"code":-32603,"message":"backend unavailable"}}'; sleep 5"#;
+        let p = probe("/bin/sh", &["-c", codex]);
+        let deadline = Instant::now() + p.limits.timeout;
+        let mut login = LoginSeen::default();
+        let err = read_quota_until(&CodexRateLimits, &p, deadline, &mut login)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), QuotaFailureKind::Upstream);
+        assert_eq!(login, LoginSeen::Unconfirmed);
+
+        // Failing before `account/read` answers leaves the login unseen.
+        let early =
+            r#"read -r a; echo '{"id":1,"error":{"code":-32603,"message":"boom"}}'; sleep 5"#;
+        let p = probe("/bin/sh", &["-c", early]);
+        let mut login = LoginSeen::default();
+        let deadline = Instant::now() + p.limits.timeout;
+        assert!(
+            read_quota_until(&CodexRateLimits, &p, deadline, &mut login)
+                .await
+                .is_err()
+        );
+        assert_eq!(login, LoginSeen::Unseen);
     }
 
     #[cfg(unix)]

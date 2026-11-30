@@ -89,6 +89,8 @@ interface Row {
   requestError: string | null;
   /** The gateway has no quota source for this provider. */
   absent: boolean;
+  /** Every answer came from a profile the snapshot does not show, until rechecks ran out. */
+  changed?: boolean;
 }
 
 /** What every mounted panel shares per gateway client. */
@@ -113,6 +115,10 @@ function sharedOf(client: GatewayClient): ClientQuotas {
   return state;
 }
 
+/** Rechecks of a provider answered for a profile the snapshot does not show, and their spacing. */
+const MAX_RECHECKS = 3;
+const RECHECK_DELAY = 2_000;
+
 /** The gateway refused the credentials: nothing read with them may stay on screen. */
 function isAuthFailure(err: unknown): boolean {
   return err instanceof ApiError && (err.status === 401 || err.status === 403);
@@ -132,12 +138,16 @@ function useProviderQuotas(targets: readonly Target[], gatewayVersion: string) {
   const versionRef = useRef(gatewayVersion);
   /** The request this panel awaits per provider, so it never asks twice at once for one account. */
   const busy = useRef(new Map<string, { generation: number; account: string }>());
+  /** Answers in a row per provider that came from a profile the snapshot does not show. */
+  const mismatched = useRef(new Map<string, number>());
+  const [recheck, setRecheck] = useState(0);
 
   // Declared before the read effect so a new client or gateway is reset before it is read.
   useEffect(() => {
     clientRef.current = client;
     versionRef.current = gatewayVersion;
     busy.current = new Map();
+    mismatched.current = new Map();
     setRows({});
     setUnsupported(sharedOf(client).unsupported === gatewayVersion);
     setForcing(0);
@@ -170,8 +180,22 @@ function useProviderQuotas(targets: readonly Target[], gatewayVersion: string) {
             (report) => {
               if (!owns()) return;
               const quota = report.providers.find((p) => p.provider_id === id) ?? null;
-              // Read with a profile this snapshot does not show yet: the next snapshot reads it.
-              if (quota?.launch_revision && revision && quota.launch_revision !== revision) return;
+              if (quota?.launch_revision && revision && quota.launch_revision !== revision) {
+                // Read with a profile this snapshot does not show: a new snapshot reads again,
+                // and so does a recheck shortly after, in case the profile changed back.
+                const misses = (mismatched.current.get(id) ?? 0) + 1;
+                mismatched.current.set(id, misses);
+                if (misses <= MAX_RECHECKS) {
+                  setRecheck((n) => n + 1);
+                } else {
+                  setRows((prev) => ({
+                    ...prev,
+                    [id]: { account, quota: null, stale: null, requestError: null, absent: false, changed: true },
+                  }));
+                }
+                return;
+              }
+              mismatched.current.delete(id);
               if (quota?.snapshot) memory.set(id, { account, quota });
               else memory.delete(id);
               setRows((prev) => ({
@@ -218,6 +242,20 @@ function useProviderQuotas(targets: readonly Target[], gatewayVersion: string) {
   useEffect(() => {
     if (targets.length > 0) read(targets, false, false);
   }, [targets, gatewayVersion, read]);
+  useEffect(() => {
+    const due = () =>
+      targets.filter((target) => {
+        const misses = mismatched.current.get(target.id) ?? 0;
+        return misses > 0 && misses <= MAX_RECHECKS;
+      });
+    if (due().length === 0) return;
+    // Decided when it fires: a provider answered meanwhile needs no recheck.
+    const timer = window.setTimeout(() => {
+      const list = due();
+      if (list.length > 0) read(list, false, false);
+    }, RECHECK_DELAY);
+    return () => window.clearTimeout(timer);
+  }, [recheck, targets, read]);
   const refresh = useCallback(() => {
     if (targets.length > 0) read(targets, true, true);
   }, [targets, read]);
@@ -236,8 +274,8 @@ function useProviderQuotas(targets: readonly Target[], gatewayVersion: string) {
 /** Finished turns show in the quota within this long: one forced read per interval at most. */
 const TURN_REFRESH = MINUTE;
 /**
- * A finished turn is read no sooner than this, past the gateway's 5 s refresh throttle, so the
- * read is never answered with a snapshot taken before the turn.
+ * A finished turn is read no sooner than this. A forced read takes only an answer, or joins only
+ * a read, that started within the gateway's 5 s throttle, so the answer started after the turn.
  */
 const TURN_GRACE = 6_000;
 
@@ -253,57 +291,77 @@ function callsKey(usage: UsageSummary | undefined): string | null {
 function parseCalls(key: string): Map<string, string> {
   const calls = new Map<string, string>();
   for (const line of key ? key.split("\n") : []) {
-    const tab = line.indexOf("\t");
-    calls.set(line.slice(0, tab), line.slice(tab + 1));
+    const [id = "", count = ""] = line.split("\t");
+    calls.set(id, count);
   }
   return calls;
 }
 
+/** When a provider's oldest and newest turns not yet read were seen. */
+interface UnreadTurns {
+  first: number;
+  last: number;
+}
+
 /**
  * Reads a provider again after turns on it finish (its call count moves), so a balance never
- * stays at its pre-turn value while the other CLIs are left alone. A burst of turns makes one
- * forced read, at most one per `TURN_REFRESH`.
+ * stays at its pre-turn value while the other CLIs are left alone. Each provider is read
+ * `TURN_GRACE` after its newest turn, at most once per `TURN_REFRESH`, and no later than
+ * `TURN_REFRESH` after its oldest unread turn while turns keep coming. A turn too recent for
+ * the read that fires stays unread for the next one.
  */
 function useRefreshAfterTurns(calls: string | null, refresh: (ids: ReadonlySet<string>) => void): void {
   const { client } = useGateway();
   const seen = useRef<{ client: GatewayClient; calls: Map<string, string> } | null>(null);
-  const pending = useRef(new Set<string>());
-  /** When the oldest pending turn was seen. */
-  const pendingSince = useRef(0);
-  const lastRead = useRef(0);
-  const [due, setDue] = useState(0);
+  const unread = useRef(new Map<string, UnreadTurns>());
+  const lastRead = useRef(new Map<string, number>());
+  const [rearm, setRearm] = useState(0);
   useEffect(() => {
     if (calls === null) return;
     const before = seen.current;
-    const now = parseCalls(calls);
-    seen.current = { client, calls: now };
+    const counts = parseCalls(calls);
+    seen.current = { client, calls: counts };
     // The first usage of a client is where it starts, not a finished turn.
     if (before?.client !== client) {
-      pending.current = new Set();
+      unread.current = new Map();
+      lastRead.current = new Map();
       return;
     }
-    let added = false;
-    for (const [id, count] of now) {
-      if (before.calls.get(id) === count || pending.current.has(id)) continue;
-      if (pending.current.size === 0) pendingSince.current = Date.now();
-      pending.current.add(id);
-      added = true;
+    const now = Date.now();
+    let moved = false;
+    for (const [id, count] of counts) {
+      if (before.calls.get(id) === count) continue;
+      unread.current.set(id, { first: unread.current.get(id)?.first ?? now, last: now });
+      moved = true;
     }
-    if (added) setDue((n) => n + 1);
+    if (moved) setRearm((n) => n + 1);
   }, [client, calls]);
   useEffect(() => {
-    if (pending.current.size === 0) return;
+    if (unread.current.size === 0) return;
+    const dueAt = (id: string, turns: UnreadTurns) =>
+      Math.max(
+        (lastRead.current.get(id) ?? 0) + TURN_REFRESH,
+        Math.min(turns.last + TURN_GRACE, turns.first + TURN_REFRESH),
+      );
+    const next = Math.min(...[...unread.current].map(([id, turns]) => dueAt(id, turns)));
     const timer = window.setTimeout(
       () => {
-        lastRead.current = Date.now();
-        const ids = pending.current;
-        pending.current = new Set();
-        refresh(ids);
+        const now = Date.now();
+        const ids = new Set<string>();
+        for (const [id, turns] of unread.current) {
+          if (dueAt(id, turns) > now) continue;
+          ids.add(id);
+          lastRead.current.set(id, now);
+          if (turns.last + TURN_GRACE <= now) unread.current.delete(id);
+          else unread.current.set(id, { first: now, last: turns.last });
+        }
+        if (ids.size > 0) refresh(ids);
+        setRearm((n) => n + 1);
       },
-      Math.max(0, lastRead.current + TURN_REFRESH - Date.now(), pendingSince.current + TURN_GRACE - Date.now()),
+      Math.max(0, next - Date.now()),
     );
     return () => window.clearTimeout(timer);
-  }, [due, refresh]);
+  }, [rearm, refresh]);
 }
 
 /** Grace after a window resets before reading it again, so the CLI already reports the refill. */
@@ -370,6 +428,9 @@ function windowLabel(meter: QuotaMeter, t: QuotaText): string {
   if (mins >= 40_320 && mins <= 44_640) return t.window.monthly;
   if (mins > 0 && mins % 1440 === 0) return t.window.days(mins / 1440);
   if (mins > 0 && mins % 60 === 0) return t.window.hours(mins / 60);
+  if (mins > 0) return t.window.minutes(mins);
+  // Codex: a spend limit the workspace set for this member, with no fixed window.
+  if (meter.id === "individual") return t.window.individual;
   return meter.label?.trim() || t.window.period;
 }
 
@@ -493,7 +554,14 @@ function ProviderRow({ id, row, now, t }: { id: string; row: Row | undefined; no
     : (quota?.error ?? (row?.requestError ? { kind: "request", message: row.requestError } : null));
 
   let body: React.ReactNode;
-  if (failure) {
+  if (row?.changed) {
+    body = (
+      <div className={cn(LINE_H, "flex min-w-0 items-center gap-2 text-[12px]")}>
+        <Pill tone="warn">{t.changed}</Pill>
+        <span className="truncate text-fg-3">{t.changedHint}</span>
+      </div>
+    );
+  } else if (failure) {
     body = (
       <div className={cn(LINE_H, "flex min-w-0 items-center gap-2 text-[12px]")}>
         <Pill tone="warn">

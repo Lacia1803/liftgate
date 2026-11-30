@@ -131,9 +131,11 @@ const zh = {
       daily: "每日",
       weekly: "每周",
       monthly: "每月",
+      minutes: (n: number) => `${n} 分钟`,
       hours: (n: number) => `${n} 小时`,
       days: (n: number) => `${n} 天`,
       period: "本期",
+      individual: "个人上限",
     },
     left: (pct: string) => `剩 ${pct}`,
     exhausted: "已用完",
@@ -157,6 +159,8 @@ const zh = {
     },
     requestFailed: "请求失败",
     stale: "刷新失败",
+    changed: "配置已变更",
+    changedHint: "读取期间这个 Provider 的配置发生了变化，点刷新重新读取",
   },
 };
 
@@ -293,9 +297,11 @@ const en: UsageMessages = {
       daily: "Daily",
       weekly: "Weekly",
       monthly: "Monthly",
+      minutes: (n) => `${n}-minute`,
       hours: (n) => `${n}-hour`,
       days: (n) => `${n}-day`,
       period: "This period",
+      individual: "Your limit",
     },
     left: (pct) => `${pct} left`,
     exhausted: "Used up",
@@ -319,6 +325,8 @@ const en: UsageMessages = {
     },
     requestFailed: "Request failed",
     stale: "Refresh failed",
+    changed: "Settings changed",
+    changedHint: "This provider's settings changed while it was read; refresh to read it again",
   },
 };
 

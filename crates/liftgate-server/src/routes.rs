@@ -5103,7 +5103,20 @@ async fn handle_set_cache_config<B: AcpBackend>(
 /// `GET /api/telemetry/quota[?provider=<id>][&refresh=1]`: plan quota of every enabled
 /// stateful provider, read through its official CLI. Per-provider failures are reported inside
 /// the body, so the endpoint answers `200` whenever the request itself is valid.
+/// Every answer of the quota route, refusals included, is `Cache-Control: no-store`: account
+/// data and the guards' verdicts must never come from an HTTP cache.
 async fn handle_get_quota<B: AcpBackend>(
+    state: State<AppState<B>>,
+    headers: HeaderMap,
+    uri: Uri,
+) -> Response {
+    let mut resp = quota_response(state, headers, uri).await;
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp
+}
+
+async fn quota_response<B: AcpBackend>(
     State(state): State<AppState<B>>,
     headers: HeaderMap,
     uri: Uri,
@@ -5127,7 +5140,8 @@ async fn handle_get_quota<B: AcpBackend>(
     {
         return forbidden_origin_response();
     }
-    let only = match query_param(&uri, "provider") {
+    // `?provider=` names no provider: rejected, never read as "every provider".
+    let only = match raw_query_param(&uri, "provider") {
         None => None,
         Some(raw) => match liftgate_types::provider::ProviderId::try_new(raw) {
             Ok(id) => Some(id),
@@ -5148,8 +5162,15 @@ async fn handle_get_quota<B: AcpBackend>(
     let report =
         crate::quota::read_quota_report(state.telemetry.provider_registry(), ctx, only, force)
             .await;
-    // Account data, read under the guards above: no HTTP cache may hand it out again.
-    ([(header::CACHE_CONTROL, "no-store")], Json(report)).into_response()
+    Json(report).into_response()
+}
+
+/// The trimmed value of `key` in the query string, empty included.
+fn raw_query_param<'a>(uri: &'a Uri, key: &str) -> Option<&'a str> {
+    uri.query()?.split('&').find_map(|pair| {
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        (k == key).then_some(v.trim())
+    })
 }
 
 /// Header the dashboard sends with quota reads, and that direct clients of a keyless gateway
@@ -5158,13 +5179,20 @@ const QUOTA_CLIENT_HEADER: &str = "x-liftgate-client";
 
 /// Over plain HTTP to a non-loopback address, a browser sends neither `Origin` nor
 /// `Sec-Fetch-Site` on a cross-site no-CORS `GET` (`<img src>`), so any page could start the
-/// CLIs of a keyless gateway there. Such a request must carry [`QUOTA_CLIENT_HEADER`], which a
-/// no-CORS request cannot send; a page can only add it after a CORS preflight, and then its
-/// `Origin` shows. Loopback hosts are exempt: browsers always send `Sec-Fetch-Site` to them.
+/// CLIs of a keyless gateway there; and a page on another port of the same address is
+/// `same-site`. Without `Origin`, such a request must be `same-origin` (or user-initiated,
+/// `none`) or carry [`QUOTA_CLIENT_HEADER`], which a no-CORS request cannot send: a page can
+/// only add it after a CORS preflight, and then its `Origin` shows. Loopback hosts are exempt:
+/// browsers always send `Sec-Fetch-Site` to them, and loopback pages may use the gateway.
 fn quota_client_ok(headers: &HeaderMap, host: &str, api_key_configured: bool) -> bool {
+    let site = headers
+        .get("sec-fetch-site")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
     api_key_configured
         || headers.contains_key(header::ORIGIN)
-        || headers.contains_key("sec-fetch-site")
+        || site.eq_ignore_ascii_case("same-origin")
+        || site.eq_ignore_ascii_case("none")
         || is_loopback_host(&authority_host(host))
         || headers
             .get(QUOTA_CLIENT_HEADER)
@@ -5659,13 +5687,7 @@ async fn handle_ui_static<B: AcpBackend>(
             return StatusCode::NOT_FOUND.into_response();
         };
 
-        let mime = guess_mime_type(&target_file);
-        return (
-            StatusCode::OK,
-            [(header::CONTENT_TYPE, mime)],
-            Bytes::from(bytes),
-        )
-            .into_response();
+        return ui_file(guess_mime_type(&target_file), Bytes::from(bytes));
     }
 
     if !state.embedded_ui.is_empty() {
@@ -5682,13 +5704,10 @@ async fn handle_ui_static<B: AcpBackend>(
                 })?
             });
         if let Some((matched_path, bytes)) = found {
-            let mime = guess_mime_type(StdPath::new(matched_path));
-            return (
-                StatusCode::OK,
-                [(header::CONTENT_TYPE, mime)],
+            return ui_file(
+                guess_mime_type(StdPath::new(matched_path)),
                 Bytes::from_static(bytes),
-            )
-                .into_response();
+            );
         }
         return StatusCode::NOT_FOUND.into_response();
     }
@@ -5718,6 +5737,22 @@ fn guess_mime_type(path: &StdPath) -> &'static str {
         Some("woff") => "font/woff",
         _ => "application/octet-stream",
     }
+}
+
+/// A dashboard file. Only the dashboard's own origin may frame it: a framed dashboard would
+/// make its (legitimate) requests on behalf of the framing page, starting quota CLIs or
+/// clicking provider changes.
+fn ui_file(mime: &'static str, body: Bytes) -> Response {
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, mime),
+            (header::CONTENT_SECURITY_POLICY, "frame-ancestors 'self'"),
+            (header::X_FRAME_OPTIONS, "SAMEORIGIN"),
+        ],
+        body,
+    )
+        .into_response()
 }
 
 async fn cors_middleware(req: Request, next: Next) -> Response {
