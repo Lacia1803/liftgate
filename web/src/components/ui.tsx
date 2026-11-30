@@ -492,8 +492,14 @@ export function tabPanelProps(idPrefix: string, value: string): {
   id: string;
   role: "tabpanel";
   "aria-labelledby": string;
+  tabIndex: 0;
 } {
-  return { id: `${idPrefix}-panel-${value}`, role: "tabpanel", "aria-labelledby": `${idPrefix}-tab-${value}` };
+  return {
+    id: `${idPrefix}-panel-${value}`,
+    role: "tabpanel",
+    "aria-labelledby": `${idPrefix}-tab-${value}`,
+    tabIndex: 0,
+  };
 }
 
 /**

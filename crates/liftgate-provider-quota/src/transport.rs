@@ -2,7 +2,9 @@
 //! JSON-RPC session. Both run in their own process group and die with it, stderr goes to null
 //! (the read never keeps what a CLI writes there), and stdout is capped in total.
 
+use std::ffi::OsString;
 use std::io;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::{ExitStatus, Stdio};
 use std::sync::Arc;
@@ -18,6 +20,7 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncReadExt, ReadBuf};
 use tokio::process::{Child, Command};
+use tokio::sync::Semaphore;
 use tokio::time::{Instant, timeout_at};
 
 use crate::{
@@ -28,8 +31,87 @@ use crate::{
 /// JSON-RPC 2.0 "Method not found".
 const METHOD_NOT_FOUND: i64 = -32601;
 
-fn spawn(probe: &QuotaProbe, stdin: Stdio) -> Result<(Child, ProcessGroupGuard), QuotaError> {
-    let mut cmd = Command::new(&probe.program);
+/// Blocking threads that may walk `PATH` at once. A hung file system stalls at most these, and
+/// a read waiting for one still ends at its deadline.
+static LOOKUPS: Semaphore = Semaphore::const_new(2);
+
+/// The program a probe runs: a path as given, or a bare name found on the `PATH` the child
+/// gets, the way a shell would (Windows `exe`/`cmd`/`bat` shims too). Searching never runs on
+/// an async worker. A name found nowhere fails as not installed.
+async fn locate(probe: &QuotaProbe, deadline: Instant) -> Result<PathBuf, QuotaError> {
+    let timed_out = || QuotaError::Timeout {
+        after: probe.limits.timeout,
+    };
+    if probe.program.components().count() != 1 {
+        return Ok(probe.program.clone());
+    }
+    let search = child_path(probe);
+    let name = probe.program.clone();
+    let permit = timeout_at(deadline, LOOKUPS.acquire())
+        .await
+        .map_err(|_elapsed| timed_out())?
+        // `LOOKUPS` is never closed.
+        .map_err(|_closed| QuotaError::Io(io::Error::other("lookup pool closed")))?;
+    let lookup = tokio::task::spawn_blocking(move || {
+        // Held until the search is over, even when its caller gave up.
+        let _permit = permit;
+        search.and_then(|search| find_on_path(&name, &search))
+    });
+    match timeout_at(deadline, lookup).await {
+        Ok(Ok(Some(found))) => Ok(found),
+        Ok(Ok(None)) => Err(QuotaError::Spawn {
+            program: probe.program.display().to_string(),
+            source: io::Error::from(io::ErrorKind::NotFound),
+        }),
+        Ok(Err(join)) => Err(QuotaError::Io(io::Error::other(join))),
+        Err(_elapsed) => Err(timed_out()),
+    }
+}
+
+/// The `PATH` the child sees: the probe's own, else the gateway's unless the probe removes it.
+fn child_path(probe: &QuotaProbe) -> Option<OsString> {
+    let is_path = |key: &str| {
+        if cfg!(windows) {
+            key.eq_ignore_ascii_case("PATH")
+        } else {
+            key == "PATH"
+        }
+    };
+    if let Some((_, value)) = probe.env.iter().rev().find(|(key, _)| is_path(key)) {
+        return Some(OsString::from(value));
+    }
+    if probe.env_remove.iter().any(|key| is_path(key)) {
+        return None;
+    }
+    std::env::var_os("PATH")
+}
+
+fn find_on_path(name: &Path, search: &OsString) -> Option<PathBuf> {
+    std::env::split_paths(search).find_map(|dir| {
+        let full = dir.join(name);
+        if full.is_file() {
+            return Some(full);
+        }
+        if !cfg!(windows) {
+            return None;
+        }
+        ["exe", "cmd", "bat"].into_iter().find_map(|ext| {
+            let mut file = name.as_os_str().to_owned();
+            file.push(".");
+            file.push(ext);
+            let shim = dir.join(file);
+            shim.is_file().then_some(shim)
+        })
+    })
+}
+
+async fn spawn(
+    probe: &QuotaProbe,
+    stdin: Stdio,
+    deadline: Instant,
+) -> Result<(Child, ProcessGroupGuard), QuotaError> {
+    let program = locate(probe, deadline).await?;
+    let mut cmd = Command::new(&program);
     cmd.args(&probe.args)
         .current_dir(&probe.cwd)
         .stdin(stdin)
@@ -76,7 +158,7 @@ pub(crate) async fn run_one_shot(
     probe: &QuotaProbe,
     deadline: Instant,
 ) -> Result<OneShotOutput, QuotaError> {
-    let (mut child, _group) = spawn(probe, Stdio::null())?;
+    let (mut child, _group) = spawn(probe, Stdio::null(), deadline).await?;
     let stdout = child
         .stdout
         .take()
@@ -158,8 +240,8 @@ pub(crate) struct RpcSession {
 }
 
 impl RpcSession {
-    pub fn spawn(probe: &QuotaProbe, deadline: Instant) -> Result<Self, QuotaError> {
-        let (mut child, group) = spawn(probe, Stdio::piped())?;
+    pub async fn spawn(probe: &QuotaProbe, deadline: Instant) -> Result<Self, QuotaError> {
+        let (mut child, group) = spawn(probe, Stdio::piped(), deadline).await?;
         let stdin = child
             .stdin
             .take()

@@ -216,7 +216,7 @@ impl QuotaSource for CodexRateLimits {
         deadline: Instant,
         login: &mut LoginSeen,
     ) -> Result<QuotaSnapshot, QuotaError> {
-        let rpc = RpcSession::spawn(probe, deadline)?;
+        let rpc = RpcSession::spawn(probe, deadline).await?;
         let _: Value = rpc
             .request(
                 "initialize",
@@ -260,7 +260,7 @@ impl QuotaSource for GrokBilling {
         deadline: Instant,
         _login: &mut LoginSeen,
     ) -> Result<QuotaSnapshot, QuotaError> {
-        let rpc = RpcSession::spawn(probe, deadline)?;
+        let rpc = RpcSession::spawn(probe, deadline).await?;
         let init: InitializeResult = rpc
             .request(
                 "initialize",
@@ -418,6 +418,22 @@ mod tests {
                 .await
                 .unwrap_err();
             assert_eq!(err.kind(), QuotaFailureKind::NotInstalled, "{driver:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_bare_name_missing_from_the_child_path_is_not_installed() {
+        let empty = std::env::temp_dir().join("liftgate-quota-empty-path");
+        std::fs::create_dir_all(&empty).unwrap();
+        let mut on_empty = probe("liftgate-definitely-missing-cli", &[]);
+        on_empty.env = vec![("PATH".to_owned(), empty.display().to_string())];
+        let mut no_path = probe("liftgate-definitely-missing-cli", &[]);
+        no_path.env_remove = vec!["PATH".to_owned()];
+        for p in [on_empty, no_path] {
+            for driver in ALL {
+                let err = read_quota(&driver, &p).await.unwrap_err();
+                assert_eq!(err.kind(), QuotaFailureKind::NotInstalled, "{driver:?}");
+            }
         }
     }
 

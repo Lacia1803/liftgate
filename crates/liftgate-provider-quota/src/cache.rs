@@ -134,6 +134,9 @@ struct Inflight {
 }
 
 struct Slot {
+    /// Bumped when the provider is removed: reads still running for the removed provider
+    /// answer their own callers but store nothing for one added back under the same id.
+    generation: u64,
     entry: Option<Entry>,
     /// Reads queued or in progress, oldest first, each answering the callers of its own probe.
     reads: Vec<Inflight>,
@@ -147,6 +150,7 @@ struct Slot {
 impl Default for Slot {
     fn default() -> Self {
         Self {
+            generation: 0,
             entry: None,
             reads: Vec::new(),
             newest: None,
@@ -211,16 +215,15 @@ impl QuotaCache {
             slot.entry = None;
             slot.reads.clear();
             slot.newest = None;
-            // Every read task holds a clone of its slot's permit until it ends.
+            slot.generation = slot.generation.wrapping_add(1);
+            // Every read task holds a clone of its slot's permit until it ends; a slot dropped
+            // here has no read left that could store into a new one.
             Arc::strong_count(&slot.permit) > 1
         });
     }
 
-    /// Reads `provider_id`'s quota through `source`, serving a fresh cached answer while the
-    /// source and probe are unchanged. A caller arriving while a read of the same probe is
-    /// queued or running joins it instead of starting another. `force` skips the TTL: it takes
-    /// only an answer, or joins only a read, that started less than `min_refresh` ago.
-    /// `probe.limits.timeout` bounds the read from now, time in the queue included.
+    /// Reads `provider_id`'s quota through `source` within `probe.limits.timeout` from now: see
+    /// [`Self::begin`].
     pub async fn read<S>(
         &self,
         provider_id: &str,
@@ -232,25 +235,29 @@ impl QuotaCache {
         S: QuotaSource + Hash + Send + Sync + 'static,
     {
         let deadline = Instant::now() + probe.limits.timeout;
-        self.read_until(provider_id, source, probe, force, deadline)
+        self.begin(provider_id, source, probe, force, deadline)
+            .wait()
             .await
     }
 
-    /// [`Self::read`] bounded by `deadline` instead, for a caller that spent part of the read's
-    /// time before it (preparing the probe). Nothing starts once `deadline` has passed.
-    pub async fn read_until<S>(
+    /// Hands `provider_id`'s quota read to the cache now, without waiting: a fresh cached answer
+    /// while the source and probe are unchanged, a queued or running read of the same probe to
+    /// join, or a new read. `force` skips the TTL: it takes only an answer, or joins only a
+    /// read, that started less than `min_refresh` ago. `deadline` bounds the read, time in the queue
+    /// included, and nothing starts past it.
+    pub fn begin<S>(
         &self,
         provider_id: &str,
         source: S,
         probe: QuotaProbe,
         force: bool,
         deadline: Instant,
-    ) -> QuotaReading
+    ) -> PendingQuota
     where
         S: QuotaSource + Hash + Send + Sync + 'static,
     {
         let fingerprint = fingerprint(&source, &probe);
-        self.read_with(
+        self.begin_with(
             provider_id,
             fingerprint,
             force,
@@ -261,9 +268,55 @@ impl QuotaCache {
                 Fetched { result, login }
             },
         )
-        .await
     }
 
+    fn begin_with<F, Fut>(
+        &self,
+        provider_id: &str,
+        fingerprint: u64,
+        force: bool,
+        deadline: Instant,
+        fetch: F,
+    ) -> PendingQuota
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output: Into<Fetched>> + Send + 'static,
+    {
+        let min_refresh = self.config.min_refresh;
+        let mut slots = lock(&self.slots);
+        let slot = slots.entry(provider_id.to_owned()).or_default();
+        // A forced read never settles for one that started before its throttle window.
+        let joinable = |read: &&Inflight| {
+            read.fingerprint == fingerprint
+                && (!force || read.started.is_none_or(|at| at.elapsed() < min_refresh))
+        };
+        let answer = if let Some(read) = slot.reads.iter().rev().find(joinable) {
+            // Asked for last, this probe's answer is the one to keep (a profile changed and
+            // changed back is not read twice).
+            slot.newest = Some(read.id);
+            Answer::Joined {
+                done: read.done.clone(),
+                deadline,
+                since: Instant::now(),
+            }
+        } else if let Some(reading) = self.fresh(slot, fingerprint, force) {
+            // This answer is what the provider shows now: a read asked earlier for another
+            // profile must not replace it.
+            let superseded = slot
+                .reads
+                .iter()
+                .any(|read| Some(read.id) == slot.newest && read.fingerprint != fingerprint);
+            if superseded {
+                slot.newest = None;
+            }
+            Answer::Ready(reading)
+        } else {
+            Answer::Own(self.start(slot, provider_id, fingerprint, deadline, fetch()))
+        };
+        PendingQuota { answer }
+    }
+
+    #[cfg(test)]
     async fn read_with<F, Fut>(
         &self,
         provider_id: &str,
@@ -276,50 +329,9 @@ impl QuotaCache {
         F: FnOnce() -> Fut,
         Fut: Future<Output: Into<Fetched>> + Send + 'static,
     {
-        let min_refresh = self.config.min_refresh;
-        let mut done = {
-            let mut slots = lock(&self.slots);
-            let slot = slots.entry(provider_id.to_owned()).or_default();
-            // A forced read never settles for one that started before its throttle window.
-            let joinable = |read: &&Inflight| {
-                read.fingerprint == fingerprint
-                    && (!force || read.started.is_none_or(|at| at.elapsed() < min_refresh))
-            };
-            if let Some(read) = slot.reads.iter().rev().find(joinable) {
-                // Asked for last, this probe's answer is the one to keep (a profile changed
-                // and changed back is not read twice).
-                slot.newest = Some(read.id);
-                read.done.clone()
-            } else if let Some(reading) = self.fresh(slot, fingerprint, force) {
-                // This answer is what the provider shows now: a read asked earlier for another
-                // profile must not replace it.
-                let superseded = slot
-                    .reads
-                    .iter()
-                    .any(|read| Some(read.id) == slot.newest && read.fingerprint != fingerprint);
-                if superseded {
-                    slot.newest = None;
-                }
-                return reading;
-            } else {
-                self.start(slot, provider_id, fingerprint, deadline, fetch())
-            }
-        };
-        // Cancel-safe: a caller dropped here leaves the read running for the next one.
-        let finished = done
-            .wait_for(Option::is_some)
+        self.begin_with(provider_id, fingerprint, force, deadline, fetch)
+            .wait()
             .await
-            .ok()
-            .and_then(|value| (*value).clone());
-        // Only a dropped cache (gateway shutdown) ends a read without an answer.
-        finished.unwrap_or_else(|| QuotaReading {
-            outcome: Err(QuotaFailed {
-                failure: QuotaError::Stopped.to_failure(),
-                last_good: None,
-            }),
-            fetched_at_unix_ms: unix_now_ms(),
-            cached: false,
-        })
     }
 
     fn fresh(&self, slot: &Slot, fingerprint: u64, force: bool) -> Option<QuotaReading> {
@@ -366,6 +378,7 @@ impl QuotaCache {
         let finish = Finish {
             slots: Arc::clone(&self.slots),
             provider_id: provider_id.to_owned(),
+            generation: slot.generation,
             id,
             fingerprint,
         };
@@ -424,11 +437,76 @@ impl QuotaCache {
     }
 }
 
+/// A quota read handed to the cache ([`QuotaCache::begin`]): answered already, or waiting for a
+/// read. Dropping it leaves the read running for its other callers.
+pub struct PendingQuota {
+    answer: Answer,
+}
+
+enum Answer {
+    Ready(QuotaReading),
+    /// A read started for this caller, which answers by the caller's deadline itself.
+    Own(watch::Receiver<Option<QuotaReading>>),
+    /// Another caller's read of the same probe, whose deadline may be later than this one's.
+    Joined {
+        done: watch::Receiver<Option<QuotaReading>>,
+        deadline: Instant,
+        since: Instant,
+    },
+}
+
+impl PendingQuota {
+    /// The answer. A caller that joined another caller's read gives up at its own deadline;
+    /// the read goes on for the rest.
+    pub async fn wait(self) -> QuotaReading {
+        match self.answer {
+            Answer::Ready(reading) => reading,
+            Answer::Own(done) => finished(done).await,
+            Answer::Joined {
+                done,
+                deadline,
+                since,
+            } => timeout_at(deadline, finished(done))
+                .await
+                .unwrap_or_else(|_elapsed| {
+                    failed(QuotaError::Timeout {
+                        after: deadline.saturating_duration_since(since),
+                    })
+                }),
+        }
+    }
+}
+
+/// The answer of a read. Cancel-safe: a caller dropped here leaves the read running.
+async fn finished(mut done: watch::Receiver<Option<QuotaReading>>) -> QuotaReading {
+    let answer = done
+        .wait_for(Option::is_some)
+        .await
+        .ok()
+        .and_then(|value| (*value).clone());
+    // Only a dropped cache (gateway shutdown) ends a read without an answer.
+    answer.unwrap_or_else(|| failed(QuotaError::Stopped))
+}
+
+/// A failure of this caller's own, with no earlier answer standing in.
+fn failed(err: QuotaError) -> QuotaReading {
+    QuotaReading {
+        outcome: Err(QuotaFailed {
+            failure: err.to_failure(),
+            last_good: None,
+        }),
+        fetched_at_unix_ms: unix_now_ms(),
+        cached: false,
+    }
+}
+
 /// Owned by a read task: stores its answer, and clears the in-flight mark however the task
 /// ends (finished, cancelled or panicked), so a dead read never blocks its provider.
 struct Finish {
     slots: Slots,
     provider_id: String,
+    /// The provider's generation when the read was queued.
+    generation: u64,
     id: u64,
     fingerprint: u64,
 }
@@ -447,11 +525,13 @@ impl Finish {
     }
 
     /// Builds the reading for this read's callers, dated when its CLI started, and stores it
-    /// while this read is still the provider's newest. A passing failure keeps the probe's last
-    /// good answer. Any other failure ends it, newest or not: a lasting one (the CLI is gone,
-    /// signed out or on an API key), or one after the CLI named a login it could not pin to that
-    /// answer. Then the probe's cached answer goes too, so neither a cache hit nor a later
-    /// failure brings it back.
+    /// when this read is the provider's newest, or when the cache holds an older answer of the
+    /// same probe (a provider runs one CLI at a time, so a read that ran is newer than any
+    /// answer its probe has). A passing failure keeps the probe's last good answer. Any other
+    /// failure ends it: a lasting one (the CLI is gone, signed out or on an API key), or one
+    /// after the CLI named a login it could not pin to that answer. Either way the answer it
+    /// replaces is gone, so neither a cache hit nor a later failure brings it back. A read of a
+    /// provider removed since it was queued only answers its own callers.
     fn store(
         &self,
         result: Result<QuotaSnapshot, QuotaFailure>,
@@ -459,7 +539,9 @@ impl Finish {
         started: Option<Instant>,
     ) -> QuotaReading {
         let mut slots = lock(&self.slots);
-        let slot = slots.get_mut(&self.provider_id);
+        let slot = slots
+            .get_mut(&self.provider_id)
+            .filter(|slot| slot.generation == self.generation);
         let ends_fallback = result
             .as_ref()
             .is_err_and(|failure| !is_transient(failure.kind) || login == LoginSeen::Unconfirmed);
@@ -481,22 +563,26 @@ impl Finish {
         if let Some(slot) = slot {
             slot.reads.retain(|read| read.id != self.id);
             // Nothing this probe stored is newer than this read: a provider runs one CLI at a
-            // time, and a read that never started only stored a timeout.
-            if ends_fallback
-                && slot
-                    .entry
-                    .as_ref()
-                    .is_some_and(|entry| entry.fingerprint == self.fingerprint)
-            {
-                slot.entry = None;
-            }
+            // time, so a same-probe entry always predates it.
+            let same_probe = slot
+                .entry
+                .as_ref()
+                .is_some_and(|entry| entry.fingerprint == self.fingerprint);
+            let entry = Entry {
+                fingerprint: self.fingerprint,
+                fetched_at,
+                reading: reading.clone(),
+            };
             if slot.newest == Some(self.id) {
                 slot.newest = None;
-                slot.entry = Some(Entry {
-                    fingerprint: self.fingerprint,
-                    fetched_at,
-                    reading: reading.clone(),
-                });
+                slot.entry = Some(entry);
+            } else if same_probe {
+                // A read that never started (it timed out in the queue) has nothing newer to say.
+                if reading.outcome.is_ok() && started.is_some() {
+                    slot.entry = Some(entry);
+                } else if ends_fallback {
+                    slot.entry = None;
+                }
             }
         }
         reading
@@ -1240,5 +1326,103 @@ mod tests {
             .await;
         assert!(cached.cached);
         assert_eq!(plan(&cached), Some("2"));
+    }
+
+    /// A fetch answering plan `n` after `delay`.
+    fn answer(
+        n: usize,
+        delay: Duration,
+    ) -> impl FnOnce() -> std::pin::Pin<
+        Box<dyn Future<Output = Result<QuotaSnapshot, QuotaError>> + Send>,
+    > + use<> {
+        move || {
+            Box::pin(async move {
+                tokio::time::sleep(delay).await;
+                Ok(snapshot(n))
+            })
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_newer_answer_replaces_the_same_probe_even_when_not_newest() {
+        let cache = Arc::new(QuotaCache::default());
+        cache
+            .read_with("codex", 1, false, far(), answer(1, Duration::ZERO))
+            .await;
+        tokio::time::advance(Duration::from_secs(6)).await;
+        let forced = {
+            let cache = Arc::clone(&cache);
+            let fetch = answer(2, Duration::from_secs(10));
+            tokio::spawn(async move { cache.read_with("codex", 1, true, far(), fetch).await })
+        };
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        // Another profile's read, queued behind the forced one, is the newest.
+        let other = {
+            let cache = Arc::clone(&cache);
+            let fetch = answer(3, Duration::from_secs(10));
+            tokio::spawn(async move { cache.read_with("codex", 2, false, far(), fetch).await })
+        };
+        assert_eq!(plan(&forced.await.unwrap()), Some("2"));
+        let cached = cache
+            .read_with("codex", 1, false, far(), answer(9, Duration::ZERO))
+            .await;
+        assert!(cached.cached);
+        assert_eq!(plan(&cached), Some("2"), "the older answer came back");
+        assert_eq!(plan(&other.await.unwrap()), Some("3"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_joiner_gives_up_at_its_own_deadline() {
+        let cache = Arc::new(QuotaCache::default());
+        let first = {
+            let cache = Arc::clone(&cache);
+            let fetch = answer(1, Duration::from_secs(10));
+            tokio::spawn(async move { cache.read_with("grok", 1, false, far(), fetch).await })
+        };
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let soon = Instant::now() + Duration::from_secs(2);
+        let joined = cache
+            .read_with("grok", 1, false, soon, answer(9, Duration::ZERO))
+            .await;
+        assert!(Instant::now() <= soon + Duration::from_millis(1));
+        assert!(
+            joined
+                .outcome
+                .is_err_and(|f| f.failure.kind == QuotaFailureKind::Timeout)
+        );
+        // The read went on for its own caller and stored its answer.
+        assert_eq!(plan(&first.await.unwrap()), Some("1"));
+        let cached = cache
+            .read_with("grok", 1, false, far(), answer(9, Duration::ZERO))
+            .await;
+        assert!(cached.cached);
+        assert_eq!(plan(&cached), Some("1"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_removed_providers_late_answer_is_never_stored() {
+        let cache = Arc::new(QuotaCache::default());
+        let first = {
+            let cache = Arc::clone(&cache);
+            let fetch = answer(1, Duration::from_secs(5));
+            tokio::spawn(async move { cache.read_with("grok", 1, false, far(), fetch).await })
+        };
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        cache.retain(|_| false);
+        // Added back with the same probe: its read times out queued behind the removed CLI.
+        let soon = Instant::now() + Duration::from_secs(1);
+        let again = cache
+            .read_with("grok", 1, false, soon, answer(9, Duration::ZERO))
+            .await;
+        assert!(again.outcome.is_err());
+        assert_eq!(plan(&first.await.unwrap()), Some("1"));
+        let next = cache
+            .read_with("grok", 1, false, far(), answer(9, Duration::ZERO))
+            .await;
+        assert_ne!(
+            plan(&next),
+            Some("1"),
+            "the removed provider's answer was stored"
+        );
     }
 }

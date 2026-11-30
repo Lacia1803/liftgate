@@ -588,8 +588,7 @@ function ProviderRow({ id, row, now, t }: { id: string; row: Row | undefined; no
   ].filter((fact): fact is string => !!fact);
   const groups = snap?.groups.filter((g) => g.meters.length > 0) ?? [];
   // A block the meters already explain (a used-up window) needs no second mark.
-  const blocked =
-    !!snap?.blocked && !groups.some((g) => g.meters.some((meter) => meterTone(meter) === "err"));
+  const blocked = !!snap?.blocked;
   // A failed re-read keeps the account's last good answer on screen, marked as not current:
   // the gateway's own (snapshot plus a passing error) or the last one it sent.
   const stale = row?.stale ?? (snap && quota?.error ? quota.error.message : null);
