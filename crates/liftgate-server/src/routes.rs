@@ -5926,6 +5926,7 @@ async fn handle_reload_providers<B: AcpBackend>(
     match state.telemetry.provider_registry().reload_from_disk() {
         Ok(reloaded) => {
             let registry = state.telemetry.provider_registry();
+            registry.forget_removed_quota(&registry.profiles_with_effective_proxy());
             tokio::spawn(async move { registry.refresh_http_catalogs(None).await });
             state.telemetry.notify_change();
             Json(json!({ "ok": true, "reloaded": reloaded })).into_response()
@@ -6131,6 +6132,7 @@ async fn handle_remove_provider<B: AcpBackend>(
     match registry.remove_provider(&id) {
         Ok(removed) => {
             registry.set_discovered_models(&id, Vec::new());
+            registry.forget_removed_quota(&registry.profiles_with_effective_proxy());
             state.telemetry.notify_change();
             Json(json!({
                 "ok": true,

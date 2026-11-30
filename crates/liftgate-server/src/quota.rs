@@ -6,8 +6,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use liftgate_provider_quota::{
-    LastGood, ProbeLogin, QuotaDriver, QuotaFailed, QuotaLimits, QuotaProbe, QuotaReading,
-    QuotaSource,
+    LastGood, ProbeLogin, QuotaDriver, QuotaError, QuotaFailed, QuotaLimits, QuotaProbe,
+    QuotaReading, QuotaSource,
 };
 use liftgate_provider_registry::{launch_revision, which_in_path};
 use liftgate_types::{
@@ -16,6 +16,7 @@ use liftgate_types::{
     quota::{ProviderQuota, QuotaReport},
 };
 use tokio::task::JoinSet;
+use tokio::time::{Instant, timeout_at};
 
 use crate::{
     acp_client::AgyLaunch,
@@ -44,9 +45,7 @@ pub async fn read_quota_report(
     // One snapshot decides eligibility, command and proxy, so a concurrent edit cannot mix
     // two versions of a profile.
     let profiles = registry.profiles_with_effective_proxy();
-    registry
-        .quota_cache()
-        .retain(|key| profiles.iter().any(|(p, _)| p.id.as_str() == key));
+    registry.forget_removed_quota(&profiles);
 
     let mut reads = JoinSet::new();
     for (index, (profile, proxy)) in profiles.into_iter().enumerate() {
@@ -56,16 +55,29 @@ pub async fn read_quota_report(
         let Some(driver) = QuotaDriver::for_driver(profile.driver) else {
             continue;
         };
-        let probe = build_probe(driver, &profile, proxy.as_ref(), &ctx, |k| {
-            std::env::var(k).ok()
-        });
         let revision = launch_revision(&profile, proxy.as_ref());
         let registry = Arc::clone(&registry);
+        let ctx = ctx.clone();
+        // The read's deadline starts now and covers finding its program.
+        let deadline = Instant::now() + ctx.limits.timeout;
         reads.spawn(async move {
-            let reading = registry
-                .quota_cache()
-                .read(profile.id.as_str(), driver, probe, force)
-                .await;
+            let timeout = ctx.limits.timeout;
+            let reading = match prepare_probe(driver, profile.clone(), proxy, ctx, deadline).await {
+                Some(probe) => {
+                    registry
+                        .quota_cache()
+                        .read_until(profile.id.as_str(), driver, probe, force, deadline)
+                        .await
+                }
+                None => QuotaReading {
+                    outcome: Err(QuotaFailed {
+                        failure: QuotaError::Timeout { after: timeout }.to_failure(),
+                        last_good: None,
+                    }),
+                    fetched_at_unix_ms: unix_now_ms(),
+                    cached: false,
+                },
+            };
             (index, provider_quota(&profile, revision, reading))
         });
     }
@@ -81,6 +93,37 @@ pub async fn read_quota_report(
     QuotaReport {
         providers: done.into_iter().map(|(_, quota)| quota).collect(),
     }
+}
+
+/// Builds the probe on a blocking thread, because finding the program may walk `PATH` (one
+/// metadata call per entry, which a slow or hung file system can stall). `None` when that
+/// outlasts `deadline`; nothing is spawned then.
+async fn prepare_probe(
+    driver: QuotaDriver,
+    profile: ProviderProfileConfig,
+    proxy: Option<ProxyUrl>,
+    ctx: QuotaContext,
+    deadline: Instant,
+) -> Option<QuotaProbe> {
+    let build = tokio::task::spawn_blocking(move || {
+        build_probe(driver, &profile, proxy.as_ref(), &ctx, |k| {
+            std::env::var(k).ok()
+        })
+    });
+    match timeout_at(deadline, build).await {
+        Ok(Ok(probe)) => Some(probe),
+        Ok(Err(err)) => {
+            tracing::warn!(error = ?err, "building a quota probe failed");
+            None
+        }
+        Err(_elapsed) => None,
+    }
+}
+
+fn unix_now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
 fn provider_quota(

@@ -139,10 +139,6 @@ struct Slot {
     reads: Vec<Inflight>,
     /// The read asked for last: only its answer replaces `entry`.
     newest: Option<u64>,
-    /// A probe whose last good answer may no longer stand in for a failure: one of its reads
-    /// failed after the CLI named a login it could not pin to that answer. Any read sets it,
-    /// newest or not; the next good answer stored for the probe clears it.
-    barred: Option<u64>,
     /// One CLI per provider: a read holds it from before its CLI starts until after the CLI
     /// was killed, so a read for a changed profile queues behind the running one.
     permit: Arc<Semaphore>,
@@ -154,7 +150,6 @@ impl Default for Slot {
             entry: None,
             reads: Vec::new(),
             newest: None,
-            barred: None,
             permit: Arc::new(Semaphore::new(1)),
         }
     }
@@ -216,7 +211,6 @@ impl QuotaCache {
             slot.entry = None;
             slot.reads.clear();
             slot.newest = None;
-            slot.barred = None;
             // Every read task holds a clone of its slot's permit until it ends.
             Arc::strong_count(&slot.permit) > 1
         });
@@ -237,8 +231,25 @@ impl QuotaCache {
     where
         S: QuotaSource + Hash + Send + Sync + 'static,
     {
-        let fingerprint = fingerprint(&source, &probe);
         let deadline = Instant::now() + probe.limits.timeout;
+        self.read_until(provider_id, source, probe, force, deadline)
+            .await
+    }
+
+    /// [`Self::read`] bounded by `deadline` instead, for a caller that spent part of the read's
+    /// time before it (preparing the probe). Nothing starts once `deadline` has passed.
+    pub async fn read_until<S>(
+        &self,
+        provider_id: &str,
+        source: S,
+        probe: QuotaProbe,
+        force: bool,
+        deadline: Instant,
+    ) -> QuotaReading
+    where
+        S: QuotaSource + Hash + Send + Sync + 'static,
+    {
+        let fingerprint = fingerprint(&source, &probe);
         self.read_with(
             provider_id,
             fingerprint,
@@ -436,8 +447,11 @@ impl Finish {
     }
 
     /// Builds the reading for this read's callers, dated when its CLI started, and stores it
-    /// while this read is still the provider's newest. A passing failure keeps the probe's
-    /// last good answer unless the CLI named a login it could not pin to that answer.
+    /// while this read is still the provider's newest. A passing failure keeps the probe's last
+    /// good answer. Any other failure ends it, newest or not: a lasting one (the CLI is gone,
+    /// signed out or on an API key), or one after the CLI named a login it could not pin to that
+    /// answer. Then the probe's cached answer goes too, so neither a cache hit nor a later
+    /// failure brings it back.
     fn store(
         &self,
         result: Result<QuotaSnapshot, QuotaFailure>,
@@ -446,12 +460,13 @@ impl Finish {
     ) -> QuotaReading {
         let mut slots = lock(&self.slots);
         let slot = slots.get_mut(&self.provider_id);
-        let unpinned = result.is_err() && login == LoginSeen::Unconfirmed;
+        let ends_fallback = result
+            .as_ref()
+            .is_err_and(|failure| !is_transient(failure.kind) || login == LoginSeen::Unconfirmed);
         let outcome = result.map_err(|failure| {
-            let keeps = is_transient(failure.kind) && login == LoginSeen::Unseen;
             let last_good = slot
                 .as_ref()
-                .filter(|slot| keeps && slot.barred != Some(self.fingerprint))
+                .filter(|_| !ends_fallback)
                 .and_then(|slot| slot.entry.as_ref())
                 .filter(|entry| entry.fingerprint == self.fingerprint)
                 .and_then(Entry::last_good);
@@ -465,14 +480,18 @@ impl Finish {
         };
         if let Some(slot) = slot {
             slot.reads.retain(|read| read.id != self.id);
-            if unpinned {
-                slot.barred = Some(self.fingerprint);
+            // Nothing this probe stored is newer than this read: a provider runs one CLI at a
+            // time, and a read that never started only stored a timeout.
+            if ends_fallback
+                && slot
+                    .entry
+                    .as_ref()
+                    .is_some_and(|entry| entry.fingerprint == self.fingerprint)
+            {
+                slot.entry = None;
             }
             if slot.newest == Some(self.id) {
                 slot.newest = None;
-                if reading.outcome.is_ok() && slot.barred == Some(self.fingerprint) {
-                    slot.barred = None;
-                }
                 slot.entry = Some(Entry {
                     fingerprint: self.fingerprint,
                     fetched_at,
@@ -1049,7 +1068,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn an_unpinned_failure_bars_the_fallback_even_when_not_newest() {
+    async fn an_unpinned_failure_ends_the_fallback_even_when_not_newest() {
         let cache = Arc::new(QuotaCache::default());
         let calls = Arc::new(AtomicUsize::new(0));
         cache
@@ -1093,7 +1112,7 @@ mod tests {
             forced.outcome.is_err_and(|f| f.last_good.is_none()),
             "the first workspace's numbers came back"
         );
-        // A good answer lifts the bar again.
+        // A good answer stands in for hiccups again.
         tokio::time::advance(Duration::from_secs(6)).await;
         let good = cache
             .read_with("codex", 1, true, far(), counting(&calls, Duration::ZERO))
@@ -1108,6 +1127,90 @@ mod tests {
             })
             .await;
         assert!(hiccup.outcome.is_err_and(|f| f.last_good.is_some()));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failure_ending_the_fallback_drops_the_cached_answer_even_when_not_newest() {
+        let cache = Arc::new(QuotaCache::default());
+        let calls = Arc::new(AtomicUsize::new(0));
+        cache
+            .read_with("codex", 1, false, far(), counting(&calls, Duration::ZERO))
+            .await;
+        tokio::time::advance(Duration::from_secs(6)).await;
+        // A forced read of the same profile names the login, then fails...
+        let forced = {
+            let cache = Arc::clone(&cache);
+            tokio::spawn(async move {
+                cache
+                    .read_with("codex", 1, true, far(), || async {
+                        tokio::time::sleep(Duration::from_secs(10)).await;
+                        Fetched {
+                            result: Err(QuotaError::Rpc {
+                                method: "account/rateLimits/read",
+                                code: -32603,
+                            }),
+                            login: LoginSeen::Unconfirmed,
+                        }
+                    })
+                    .await
+            })
+        };
+        // ...while a read for another profile, queued behind it, is the newest.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let other = {
+            let cache = Arc::clone(&cache);
+            let fetch = counting(&calls, Duration::from_secs(10));
+            tokio::spawn(async move { cache.read_with("codex", 2, false, far(), fetch).await })
+        };
+        assert!(forced.await.unwrap().outcome.is_err());
+        // The first profile's cached numbers went with that failure: it is read again.
+        let again = cache
+            .read_with("codex", 1, false, far(), counting(&calls, Duration::ZERO))
+            .await;
+        assert!(
+            !again.cached,
+            "the old workspace's numbers were served from the cache"
+        );
+        assert_eq!(plan(&again), Some("3"));
+        assert_eq!(plan(&other.await.unwrap()), Some("2"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_lasting_failure_ends_the_fallback_even_when_not_newest() {
+        let cache = Arc::new(QuotaCache::default());
+        let calls = Arc::new(AtomicUsize::new(0));
+        cache
+            .read_with("codex", 1, false, far(), counting(&calls, Duration::ZERO))
+            .await;
+        tokio::time::advance(Duration::from_secs(61)).await;
+        // A slow read finds the CLI moved to an API key (before it named any login)...
+        let slow = {
+            let cache = Arc::clone(&cache);
+            tokio::spawn(async move {
+                cache
+                    .read_with("codex", 1, false, far(), || async {
+                        tokio::time::sleep(Duration::from_secs(10)).await;
+                        Err::<QuotaSnapshot, _>(QuotaError::Unsupported {
+                            reason: "API-key logins have no plan quota",
+                        })
+                    })
+                    .await
+            })
+        };
+        // ...while a forced refresh queued behind it (the newest) times out early.
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        let forced = cache
+            .read_with("codex", 1, true, far(), || async {
+                Err::<QuotaSnapshot, _>(QuotaError::Timeout {
+                    after: Duration::from_secs(30),
+                })
+            })
+            .await;
+        assert!(slow.await.unwrap().outcome.is_err());
+        assert!(
+            forced.outcome.is_err_and(|f| f.last_good.is_none()),
+            "the ChatGPT login's numbers came back"
+        );
     }
 
     #[tokio::test(start_paused = true)]

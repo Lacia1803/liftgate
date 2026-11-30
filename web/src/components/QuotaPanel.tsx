@@ -58,10 +58,15 @@ function accountOf(provider: ProviderTelemetrySummary): string {
   return [provider.driver, provider.auth_source, provider.endpoint ?? "", provider.launch_revision ?? ""].join("|");
 }
 
+/** A profile that signs its CLI in with an API key (\`env:<VAR>\`, \`stored:vault\`): no plan quota. */
+function usesApiKey(provider: ProviderTelemetrySummary): boolean {
+  return provider.auth_source.startsWith("env:") || provider.auth_source.startsWith("stored:");
+}
+
 /** Targets as a string, so a new snapshot object with the same providers reads nothing. */
 function targetsKey(providers: readonly ProviderTelemetrySummary[]): string {
   return providers
-    .filter((p) => p.enabled && isStatefulProvider(p))
+    .filter((p) => p.enabled && isStatefulProvider(p) && !usesApiKey(p))
     .map((p) => `${p.id}\t${accountOf(p)}\t${p.launch_revision ?? ""}`)
     .join("\n");
 }
@@ -529,7 +534,13 @@ function MeterLine({ meter, now, t }: { meter: QuotaMeter; now: number; t: Quota
           // Not counted: an empty track, announced only through the value text (never as 0%).
           <div className="lg-meter" aria-hidden="true" />
         ) : (
-          <Meter ratio={meter.remaining ?? 0} tone={tone === "ok" ? undefined : tone} label={`${label}: ${value}`} />
+          // A used-up meter has nothing usable left, whatever share it reports (a reached spend
+          // limit can still say 60%).
+          <Meter
+            ratio={exhausted ? 0 : (meter.remaining ?? 0)}
+            tone={tone === "ok" ? undefined : tone}
+            label={`${label}: ${value}`}
+          />
         )}
       </div>
       <span

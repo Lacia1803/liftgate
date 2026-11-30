@@ -90,6 +90,9 @@ pub enum QuotaError {
         status: &'static str,
     },
 
+    #[error("the CLI speaks ACP protocol version {version}, not {expected}")]
+    ProtocolVersion { version: u32, expected: u32 },
+
     #[error("unexpected quota response: {what}")]
     Malformed {
         what: &'static str,
@@ -167,7 +170,9 @@ impl QuotaError {
             Self::SignedOut => QuotaFailureKind::SignedOut,
             Self::Unsupported { .. } | Self::MethodNotFound { .. } => QuotaFailureKind::Unsupported,
             Self::Timeout { .. } => QuotaFailureKind::Timeout,
-            Self::Malformed { .. } | Self::OutputTooLarge { .. } => QuotaFailureKind::Malformed,
+            Self::Malformed { .. } | Self::ProtocolVersion { .. } | Self::OutputTooLarge { .. } => {
+                QuotaFailureKind::Malformed
+            }
             Self::Spawn { .. }
             | Self::ProcessGroup(_)
             | Self::PipeUnavailable { .. }

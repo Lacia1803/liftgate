@@ -226,6 +226,17 @@ impl ProviderRuntimeRegistry {
         &self.quota_cache
     }
 
+    /// Forgets the quota answers and reads of providers that are not in `profiles` (removed
+    /// from `providers.json`), keeping only the permit of a CLI still running. Called when a
+    /// provider is removed or the file is reloaded, so one added back starts with nothing.
+    pub fn forget_removed_quota(&self, profiles: &[(ProviderProfileConfig, Option<ProxyUrl>)]) {
+        self.quota_cache.retain(|id| {
+            profiles
+                .iter()
+                .any(|(profile, _)| profile.id.as_str() == id)
+        });
+    }
+
     #[must_use]
     pub const fn stateful_pool(&self) -> &StatefulSessionPool {
         &self.stateful_pool

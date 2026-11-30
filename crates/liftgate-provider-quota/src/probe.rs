@@ -7,7 +7,9 @@ use std::time::Duration;
 
 use liftgate_provider_stateful::adapters::StatefulDialect;
 use liftgate_types::{
-    acp::ACP_PROTOCOL_VERSION, provider::ProviderDriverKind, quota::QuotaSnapshot,
+    acp::{ACP_PROTOCOL_VERSION, InitializeResult},
+    provider::ProviderDriverKind,
+    quota::QuotaSnapshot,
 };
 use serde_json::{Value, json};
 use tokio::time::{Instant, timeout_at};
@@ -70,9 +72,9 @@ pub enum LoginSeen {
     /// Nothing about the login: a passing failure keeps the probe's last good answer.
     #[default]
     Unseen,
-    /// The CLI named its login without a stable id for the workspace it reads (Codex
-    /// `account/read`), so an earlier answer may belong to another account or workspace, and a
-    /// failure keeps none.
+    /// The CLI answered which login it uses without a stable id for the workspace it reads
+    /// (Codex `account/read`), so an earlier answer may belong to another account or workspace,
+    /// and a failure keeps none.
     Unconfirmed,
 }
 
@@ -222,10 +224,12 @@ impl QuotaSource for CodexRateLimits {
             )
             .await?;
         rpc.notify("initialized", json!({})).await?;
-        let plan = parse_codex_account(rpc.request("account/read", json!({})).await?)?;
-        // `account/read` names the user but not the workspace (only its display name), and a
-        // switched workspace would show another allowance.
+        let account = rpc.request("account/read", json!({})).await?;
+        // `account/read` names the login but not the workspace (only its display name), and a
+        // switched workspace would show another allowance. Recorded before the login is judged,
+        // so an API key or a sign-out ends the fallback like any later failure.
         *login = LoginSeen::Unconfirmed;
+        let plan = parse_codex_account(account)?;
         let limits = rpc
             .request(
                 "account/rateLimits/read",
@@ -257,7 +261,7 @@ impl QuotaSource for GrokBilling {
         _login: &mut LoginSeen,
     ) -> Result<QuotaSnapshot, QuotaError> {
         let rpc = RpcSession::spawn(probe, deadline)?;
-        let _: Value = rpc
+        let init: InitializeResult = rpc
             .request(
                 "initialize",
                 json!({
@@ -268,6 +272,14 @@ impl QuotaSource for GrokBilling {
                 }),
             )
             .await?;
+        // ACP: the agent answers with the version it speaks; a client that does not speak it
+        // goes no further.
+        if init.protocol_version != ACP_PROTOCOL_VERSION {
+            return Err(QuotaError::ProtocolVersion {
+                version: init.protocol_version,
+                expected: ACP_PROTOCOL_VERSION,
+            });
+        }
         let billing = rpc
             .request("_x.ai/billing", json!({}))
             .await
@@ -477,7 +489,7 @@ mod tests {
         assert!((snap.groups[0].meters[0].remaining.unwrap().get() - 0.6).abs() < 1e-9);
 
         // An older CLI without the method is "unsupported", not a transient upstream error.
-        let grok = r#"read -r a; echo '{"jsonrpc":"2.0","id":1,"result":{}}'; read -r b; echo '{"jsonrpc":"2.0","id":2,"error":{"code":-32601,"message":"Method not found"}}'; sleep 5"#;
+        let grok = r#"read -r a; echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}'; read -r b; echo '{"jsonrpc":"2.0","id":2,"error":{"code":-32601,"message":"Method not found"}}'; sleep 5"#;
         let err = read_quota(&GrokBilling, &probe("/bin/sh", &["-c", grok]))
             .await
             .unwrap_err();
@@ -488,7 +500,7 @@ mod tests {
         );
 
         // Other JSON-RPC errors keep their code, never the CLI's message text.
-        let failing = r#"read -r a; echo '{"jsonrpc":"2.0","id":1,"result":{}}'; read -r b; echo '{"jsonrpc":"2.0","id":2,"error":{"code":-32603,"message":"proxy http://user:secret@10.0.0.1 refused"}}'; sleep 5"#;
+        let failing = r#"read -r a; echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}'; read -r b; echo '{"jsonrpc":"2.0","id":2,"error":{"code":-32603,"message":"proxy http://user:secret@10.0.0.1 refused"}}'; sleep 5"#;
         let failure = read_quota(&GrokBilling, &probe("/bin/sh", &["-c", failing]))
             .await
             .unwrap_err()
@@ -500,11 +512,47 @@ mod tests {
         );
 
         // ACP's "Authentication required" means signed out (a lasting state, not a hiccup).
-        let signed_out = r#"read -r a; echo '{"jsonrpc":"2.0","id":1,"result":{}}'; read -r b; echo '{"jsonrpc":"2.0","id":2,"error":{"code":-32000,"message":"Authentication required"}}'; sleep 5"#;
+        let signed_out = r#"read -r a; echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}'; read -r b; echo '{"jsonrpc":"2.0","id":2,"error":{"code":-32000,"message":"Authentication required"}}'; sleep 5"#;
         let err = read_quota(&GrokBilling, &probe("/bin/sh", &["-c", signed_out]))
             .await
             .unwrap_err();
         assert_eq!(err.kind(), QuotaFailureKind::SignedOut);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn grok_reads_billing_only_after_a_handshake_in_its_protocol() {
+        // Answers billing to anyone who asks; the read must not ask.
+        let billing = r#"read -r b; echo '{"jsonrpc":"2.0","id":2,"result":{"planName":"SuperGrok"}}'; sleep 5"#;
+        for init in [
+            r#"{}"#,
+            r#"{"protocolVersion":"1"}"#,
+            r#"{"protocolVersion":2}"#,
+        ] {
+            let script = format!(
+                r#"read -r a; echo '{{"jsonrpc":"2.0","id":1,"result":{init}}}'; {billing}"#
+            );
+            let err = read_quota(&GrokBilling, &probe("/bin/sh", &["-c", &script]))
+                .await
+                .unwrap_err();
+            assert_eq!(err.kind(), QuotaFailureKind::Malformed, "{init}: {err:?}");
+        }
+        let script = format!(
+            r#"read -r a; echo '{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":2}}}}'; {billing}"#
+        );
+        let err = read_quota(&GrokBilling, &probe("/bin/sh", &["-c", &script]))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                QuotaError::ProtocolVersion {
+                    version: 2,
+                    expected: 1
+                }
+            ),
+            "{err:?}"
+        );
     }
 
     #[tokio::test]
@@ -531,6 +579,30 @@ mod tests {
         assert_eq!(err.kind(), QuotaFailureKind::Upstream);
         assert_eq!(login, LoginSeen::Unconfirmed);
 
+        // An API key or a sign-out is an answer about the login too.
+        for account in [
+            r#"{"account":{"type":"apiKey"},"requiresOpenaiAuth":true}"#,
+            r#"{"account":null,"requiresOpenaiAuth":true}"#,
+        ] {
+            let script = format!(
+                r#"read -r a; echo '{{"id":1,"result":{{}}}}'; read -r b; read -r c; echo '{{"id":2,"result":{account}}}'; sleep 5"#
+            );
+            let p = probe("/bin/sh", &["-c", &script]);
+            let deadline = Instant::now() + p.limits.timeout;
+            let mut login = LoginSeen::default();
+            let err = read_quota_until(&CodexRateLimits, &p, deadline, &mut login)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(
+                    err.kind(),
+                    QuotaFailureKind::Unsupported | QuotaFailureKind::SignedOut
+                ),
+                "{account}: {err:?}"
+            );
+            assert_eq!(login, LoginSeen::Unconfirmed, "{account}");
+        }
+
         // Failing before `account/read` answers leaves the login unseen.
         let early =
             r#"read -r a; echo '{"id":1,"error":{"code":-32603,"message":"boom"}}'; sleep 5"#;
@@ -553,7 +625,7 @@ mod tests {
             "/bin/sh",
             &[
                 "-c",
-                r#"read -r a; echo '{"jsonrpc":"2.0","id":1,"result":{}}'"#,
+                r#"read -r a; echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}'"#,
             ],
         );
         let started = std::time::Instant::now();

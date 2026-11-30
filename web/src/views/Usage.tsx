@@ -1,5 +1,5 @@
 import * as React from "react";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useId, useMemo, useState } from "react";
 import {
   CalendarDays,
   ChevronLeft,
@@ -32,6 +32,7 @@ import {
   Stat,
   StatGrid,
   Tabs,
+  tabPanelProps,
   Tag,
   Unsupported,
   Usd,
@@ -1090,6 +1091,7 @@ type UsageTab = "usage" | "quota";
 export function UsageView({ arg, navigate }: ViewProps): React.JSX.Element {
   const { m } = useI18n();
   const t = m.usage;
+  const tabsId = useId();
   const quota = useQuota();
   // The period the usage page shows, kept while the quota page is open.
   const [period, setPeriod] = useState(arg === QUOTA_ARG ? null : arg);
@@ -1110,6 +1112,7 @@ export function UsageView({ arg, navigate }: ViewProps): React.JSX.Element {
           <div className="min-w-0 flex-1">
             <Tabs<UsageTab>
               ariaLabel={t.tabsAria}
+              idPrefix={tabsId}
               value={tab}
               onChange={(next) => navigate("usage", next === "quota" ? QUOTA_ARG : period)}
               tabs={[
@@ -1121,11 +1124,21 @@ export function UsageView({ arg, navigate }: ViewProps): React.JSX.Element {
           {tab === "quota" && <QuotaStatus quota={quota} />}
         </div>
       )}
-      <div className="lg-page" hidden={tab !== "usage"} data-enter={switched ? "back" : undefined}>
+      <div
+        className="lg-page"
+        hidden={tab !== "usage"}
+        data-enter={switched ? "back" : undefined}
+        {...(quota.available ? tabPanelProps(tabsId, "usage") : {})}
+      >
         <UsagePage arg={period} navigate={navigate} />
       </div>
       {quota.available && (
-        <div className="lg-page" hidden={tab !== "quota"} data-enter={switched ? "forward" : undefined}>
+        <div
+          className="lg-page"
+          hidden={tab !== "quota"}
+          data-enter={switched ? "forward" : undefined}
+          {...tabPanelProps(tabsId, "quota")}
+        >
           <QuotaPanel quota={quota} />
         </div>
       )}
