@@ -228,6 +228,21 @@
   }
 }
 
+/* A page of a tabbed view, sliding in from the side of its tab. */
+@keyframes lg-page-forward {
+  from {
+    transform: translateX(16px);
+    opacity: 0;
+  }
+}
+
+@keyframes lg-page-back {
+  from {
+    transform: translateX(-16px);
+    opacity: 0;
+  }
+}
+
 @keyframes lg-spin {
   to {
     transform: rotate(360deg);
@@ -394,6 +409,22 @@
 
   .lg-scrim {
     display: none;
+  }
+
+  /* A page of a tabbed view: spaced like the main column it replaces. */
+  .lg-page {
+    display: flex;
+    min-width: 0;
+    flex-direction: column;
+    gap: 16px;
+  }
+
+  .lg-page[data-enter="forward"] {
+    animation: lg-page-forward 200ms var(--lg-ease);
+  }
+
+  .lg-page[data-enter="back"] {
+    animation: lg-page-back 200ms var(--lg-ease);
   }
 
   @media (max-width: 900px) {

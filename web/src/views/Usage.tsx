@@ -15,7 +15,7 @@ import {
   X,
 } from "lucide-react";
 import { type DayBar, DayBars, SegmentedBar } from "@/components/charts";
-import { QuotaPanel } from "@/components/QuotaPanel";
+import { QuotaPanel, QuotaStatus, useQuota } from "@/components/QuotaPanel";
 import { Modal } from "@/components/ui/dialog";
 import {
   Button,
@@ -31,6 +31,7 @@ import {
   Segmented,
   Stat,
   StatGrid,
+  Tabs,
   Tag,
   Unsupported,
   Usd,
@@ -735,7 +736,8 @@ function DailyUsage({
   );
 }
 
-export function UsageView({ arg, navigate }: ViewProps): React.JSX.Element {
+/** Usage and cost of the period `#/usage/<arg>` names. */
+function UsagePage({ arg, navigate }: ViewProps): React.JSX.Element {
   const { client, snapshot, baseUrl, refresh } = useGateway();
   const { m, locale } = useI18n();
   const t = m.usage;
@@ -842,8 +844,6 @@ export function UsageView({ arg, navigate }: ViewProps): React.JSX.Element {
           {banner.text}
         </Note>
       )}
-
-      <QuotaPanel />
 
       <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
         <Segmented<PeriodId | "day">
@@ -1073,6 +1073,62 @@ export function UsageView({ arg, navigate }: ViewProps): React.JSX.Element {
           void refresh();
         }}
       />
+    </>
+  );
+}
+
+/** `#/usage/quota` opens the plan quota page; any other argument is a period of the usage page. */
+const QUOTA_ARG = "quota";
+
+type UsageTab = "usage" | "quota";
+
+/**
+ * Usage and cost, with the plan quota of subscription providers on a tab of its own when any
+ * provider has one here. Both pages stay mounted, so switching keeps the period, the chart page
+ * and every loaded figure.
+ */
+export function UsageView({ arg, navigate }: ViewProps): React.JSX.Element {
+  const { m } = useI18n();
+  const t = m.usage;
+  const quota = useQuota();
+  // The period the usage page shows, kept while the quota page is open.
+  const [period, setPeriod] = useState(arg === QUOTA_ARG ? null : arg);
+  if (arg !== QUOTA_ARG && arg !== period) setPeriod(arg);
+  const tab: UsageTab = quota.available && arg === QUOTA_ARG ? "quota" : "usage";
+  // Pages slide in only once the user has switched, never when the view opens.
+  const [shownTab, setShownTab] = useState(tab);
+  const [switched, setSwitched] = useState(false);
+  if (tab !== shownTab) {
+    setShownTab(tab);
+    setSwitched(true);
+  }
+
+  return (
+    <>
+      {quota.available && (
+        <div className="flex items-end justify-between gap-3">
+          <div className="min-w-0 flex-1">
+            <Tabs<UsageTab>
+              ariaLabel={t.tabsAria}
+              value={tab}
+              onChange={(next) => navigate("usage", next === "quota" ? QUOTA_ARG : period)}
+              tabs={[
+                { value: "usage", label: t.tabUsage },
+                { value: "quota", label: t.quota.title },
+              ]}
+            />
+          </div>
+          {tab === "quota" && <QuotaStatus quota={quota} />}
+        </div>
+      )}
+      <div className="lg-page" hidden={tab !== "usage"} data-enter={switched ? "back" : undefined}>
+        <UsagePage arg={period} navigate={navigate} />
+      </div>
+      {quota.available && (
+        <div className="lg-page" hidden={tab !== "quota"} data-enter={switched ? "forward" : undefined}>
+          <QuotaPanel quota={quota} />
+        </div>
+      )}
     </>
   );
 }

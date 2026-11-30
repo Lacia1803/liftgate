@@ -97,8 +97,11 @@ interface Row {
 interface ClientQuotas {
   /** Generation of the newest request per provider: only its answer is committed. */
   latest: Map<string, number>;
-  /** Last answer per provider, so coming back to the view paints at once. */
-  memory: Map<string, { account: string; quota: ProviderQuota }>;
+  /**
+   * Last answer per provider that decides its row at once on a revisit: numbers to show, or no
+   * plan quota here (`quota: null` when the gateway has no quota source for it).
+   */
+  memory: Map<string, { account: string; quota: ProviderQuota | null }>;
   /** Gateway version that has no quota endpoint (`404`): not asked again until it changes. */
   unsupported: string | null;
 }
@@ -113,6 +116,15 @@ function sharedOf(client: GatewayClient): ClientQuotas {
     perClient.set(client, state);
   }
   return state;
+}
+
+/** An answer that only says "no plan quota here": its provider is left out. */
+function isSilent(quota: ProviderQuota): boolean {
+  return !quota.snapshot && !!quota.error && SILENT_FAILURES.has(quota.error.kind);
+}
+
+function answeredRow(account: string, quota: ProviderQuota | null): Row {
+  return { account, quota, stale: null, requestError: null, absent: quota === null };
 }
 
 /** Rechecks of a provider answered for a profile the snapshot does not show, and their spacing. */
@@ -171,8 +183,11 @@ function useProviderQuotas(targets: readonly Target[], gatewayVersion: string) {
         if (loud) setForcing((n) => n + 1);
         setRows((prev) => {
           if (prev[id]?.account === account) return prev;
-          const quota = remembered?.account === account ? remembered.quota : null;
-          return { ...prev, [id]: { account, quota, stale: null, requestError: null, absent: false } };
+          const row =
+            remembered?.account === account
+              ? answeredRow(account, remembered.quota)
+              : { account, quota: null, stale: null, requestError: null, absent: false };
+          return { ...prev, [id]: row };
         });
         client
           .quota({ provider: id, refresh: force })
@@ -196,12 +211,10 @@ function useProviderQuotas(targets: readonly Target[], gatewayVersion: string) {
                 return;
               }
               mismatched.current.delete(id);
-              if (quota?.snapshot) memory.set(id, { account, quota });
+              // Failures that may pass (timeouts, a CLI signed out) are read again, never repainted.
+              if (quota === null || quota.snapshot || isSilent(quota)) memory.set(id, { account, quota });
               else memory.delete(id);
-              setRows((prev) => ({
-                ...prev,
-                [id]: { account, quota, stale: null, requestError: null, absent: quota === null },
-              }));
+              setRows((prev) => ({ ...prev, [id]: answeredRow(account, quota) }));
             },
             (err: unknown) => {
               if (!owns()) return;
@@ -646,16 +659,26 @@ function ProviderRow({ id, row, now, t }: { id: string; row: Row | undefined; no
   );
 }
 
+/** The plan quota the Usage view's quota page shows. */
+export interface QuotaState {
+  /** Providers with a plan quota here, or not answered yet, with their current account's rows. */
+  shown: ReadonlyArray<{ id: string; row: Row | undefined }>;
+  /** The gateway has the endpoint and some provider may have a plan quota: the page is worth a tab. */
+  available: boolean;
+  /** A read the user asked for is running. */
+  forcing: boolean;
+  /** When the read behind the oldest shown answer started; `null` before any answer. */
+  fetchedAt: number | null;
+  refresh: () => void;
+}
+
 /**
  * Remaining plan allowance of every enabled subscription provider (`agy`, `codex app-server`,
- * `grok`), read through each provider's own CLI. Hidden on gateways without the endpoint and
- * when no provider has a plan quota here.
+ * `grok`), read through each provider's own CLI, again after turns on a provider and after its
+ * windows reset. Providers without a plan quota here (no CLI, an API-key login) are left out.
  */
-export function QuotaPanel(): React.JSX.Element | null {
-  const { snapshot } = useGateway();
-  const { m } = useI18n();
-  const t = m.usage.quota;
-  const now = useMinuteClock();
+export function useQuota(): QuotaState {
+  const { client, snapshot } = useGateway();
   const key = targetsKey(snapshot?.providers ?? []);
   const targets = useMemo(() => parseTargets(key), [key]);
   const { rows, unsupported, forcing, refresh, refreshQuietly } = useProviderQuotas(
@@ -664,37 +687,53 @@ export function QuotaPanel(): React.JSX.Element | null {
   );
   useRefreshAfterTurns(callsKey(snapshot?.usage), refreshQuietly);
 
-  // Only rows of each provider's current account; another account's answer never shows.
-  const current = (target: Target): Row | undefined =>
-    rows[target.id]?.account === target.account ? rows[target.id] : undefined;
-  const visible = targets.filter((target) => {
-    const row = current(target);
-    if (row?.absent) return false;
-    const kind = row?.quota?.snapshot ? undefined : row?.quota?.error?.kind;
-    return !(kind && SILENT_FAILURES.has(kind));
-  });
+  // Only rows of each provider's current account; another account's answer never shows. Until
+  // this view has its own, the client's last answer decides, so a revisit never flashes a tab.
+  const { memory } = sharedOf(client);
+  const shown: Array<{ id: string; row: Row | undefined }> = [];
+  for (const { id, account } of targets) {
+    const remembered = memory.get(id);
+    const row =
+      rows[id]?.account === account
+        ? rows[id]
+        : remembered?.account === account
+          ? answeredRow(account, remembered.quota)
+          : undefined;
+    if (row?.absent || (row?.quota && isSilent(row.quota))) continue;
+    shown.push({ id, row });
+  }
 
   let fetchedAt = Number.POSITIVE_INFINITY;
   const resets: Reset[] = [];
-  for (const target of visible) {
-    const quota = current(target)?.quota;
+  for (const { id, row } of shown) {
+    const quota = row?.quota;
     if (!quota?.snapshot) continue;
     fetchedAt = Math.min(fetchedAt, quota.fetched_at_unix_ms);
     for (const group of quota.snapshot.groups) {
       for (const meter of group.meters) {
         const at = meter.resets_at_unix_ms;
         // A reset the answer already reflects needs no second read.
-        if (at != null && at > quota.fetched_at_unix_ms && meter.status !== "paused") {
-          resets.push({ id: target.id, at });
-        }
+        if (at != null && at > quota.fetched_at_unix_ms && meter.status !== "paused") resets.push({ id, at });
       }
     }
   }
   useRefreshAfterResets(resets, refreshQuietly);
 
-  if (unsupported || visible.length === 0) return null;
+  return {
+    shown,
+    available: !unsupported && shown.length > 0,
+    forcing,
+    fetchedAt: Number.isFinite(fetchedAt) ? fetchedAt : null,
+    refresh,
+  };
+}
 
-  const age = Number.isFinite(fetchedAt) ? Math.max(0, now - fetchedAt) : null;
+/** How fresh the quota page is ("Updated 3 min ago"), and a button to read it again. */
+export function QuotaStatus({ quota }: { quota: QuotaState }): React.JSX.Element {
+  const { m } = useI18n();
+  const t = m.usage.quota;
+  const now = useMinuteClock();
+  const age = quota.fetchedAt === null ? null : Math.max(0, now - quota.fetchedAt);
   const updated =
     age === null
       ? null
@@ -705,35 +744,38 @@ export function QuotaPanel(): React.JSX.Element | null {
               ? t.agoMinutes(Math.floor(age / MINUTE))
               : t.agoHours(Math.floor(age / (60 * MINUTE))),
         );
-
   return (
-    <Card
-      title={t.title}
-      bodyClassName="@container"
-      actions={
-        <>
-          {updated && (
-            <span className="text-[11.5px] text-fg-4" title={t.source}>
-              {updated}
-            </span>
-          )}
-          <Button
-            size="sm"
-            variant="ghost"
-            icon
-            aria-label={t.refresh}
-            title={t.refresh}
-            disabled={forcing}
-            onClick={refresh}
-          >
-            <RotateCw className={cn("h-3.5 w-3.5", forcing && "lg-spin")} />
-          </Button>
-        </>
-      }
-    >
-      <div className={cn("divide-y divide-line transition-opacity", forcing && "opacity-60")}>
-        {visible.map((target) => (
-          <ProviderRow key={target.id} id={target.id} row={current(target)} now={now} t={t} />
+    <div className="flex flex-none items-center gap-1.5 pb-1">
+      {updated && (
+        <span className="text-[11.5px] text-fg-4" title={t.source}>
+          {updated}
+        </span>
+      )}
+      <Button
+        size="sm"
+        variant="ghost"
+        icon
+        aria-label={t.refresh}
+        title={t.refresh}
+        disabled={quota.forcing}
+        onClick={quota.refresh}
+      >
+        <RotateCw className={cn("h-3.5 w-3.5", quota.forcing && "lg-spin")} />
+      </Button>
+    </div>
+  );
+}
+
+/** The quota page: a row per provider, its meters in columns aligned across providers. */
+export function QuotaPanel({ quota }: { quota: QuotaState }): React.JSX.Element {
+  const { m } = useI18n();
+  const t = m.usage.quota;
+  const now = useMinuteClock();
+  return (
+    <Card bodyClassName="@container">
+      <div className={cn("divide-y divide-line transition-opacity", quota.forcing && "opacity-60")}>
+        {quota.shown.map(({ id, row }) => (
+          <ProviderRow key={id} id={id} row={row} now={now} t={t} />
         ))}
       </div>
     </Card>

@@ -150,8 +150,8 @@ running, every change is hot-reloaded. Against a remote gateway (`lg remote
 while profiles and keys must be edited on the gateway host.
 
 **Plan quota.** For subscription providers (`agy`, `codex-app-server`,
-`grok-acp`), the dashboard's **Usage** view shows the plan allowance that is
-left in each window (5-hour, weekly, billing period), when it resets, and any
+`grok-acp`), the dashboard's **Usage** view shows, on its **Plan quota** tab, the plan
+allowance that is left in each window (5-hour, weekly, billing period), when it resets, and any
 credits. The gateway reads it through each CLI's own official interface and
 login: `agy -p /usage --output-format json` (answered locally, no model turn),
 `codex app-server` `account/rateLimits/read`, and `grok agent stdio`

@@ -2,6 +2,8 @@ import type * as React from "react";
 
 const zh = {
   unsupportedFeature: "用量与费用统计",
+  tabsAria: "用量与套餐额度",
+  tabUsage: "用量",
   period: {
     aria: "统计时段",
     today: "今天",
@@ -171,6 +173,8 @@ export type UsageMessages = typeof zh;
 
 const en: UsageMessages = {
   unsupportedFeature: "usage and cost tracking",
+  tabsAria: "Usage and plan quota",
+  tabUsage: "Usage",
   period: {
     aria: "Period",
     today: "Today",
