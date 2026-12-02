@@ -352,6 +352,7 @@ async fn dispatch_cockpit_action(
                     install: true,
                     proxy: None,
                     no_restart: false,
+                    provider: None,
                 },
             )
             .await

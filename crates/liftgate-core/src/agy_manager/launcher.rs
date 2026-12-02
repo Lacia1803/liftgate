@@ -1,19 +1,113 @@
 use super::*;
 
-pub fn prepare_agy_terminal_spec(
+/// Resolved `agy-acp` provider target for `lg agy login [--provider <id>]`.
+#[derive(Clone, Debug)]
+pub struct AgyProviderLoginTarget {
+    pub provider_id: String,
+    pub binary_path: Option<PathBuf>,
+    pub data_dir: Option<PathBuf>,
+    pub extra_args: Vec<String>,
+    pub proxy: Option<ProxyUrl>,
+}
+
+/// Resolves the `agy-acp` provider profile, isolated `--gemini-dir` args, binary, and proxy for `lg agy login`.
+pub fn resolve_agy_login_target(
     state_paths: &StatePaths,
     explicit_agy_bin: Option<PathBuf>,
-    argv: &[OsString],
-    proxy_override: Option<&str>,
-    hold_open_on_exit: bool,
-) -> Result<TerminalLaunchSpec, CliError> {
+    args: &AgyLoginArgs,
+) -> Result<AgyProviderLoginTarget, CliError> {
     let settings = state_paths.read_settings()?;
     let env_proxy = std::env::var("AGY_PROXY").ok();
-    let effective_proxy =
-        resolve_effective_agy_proxy(proxy_override.or(env_proxy.as_deref()), &settings)?;
-    let agy_bin = resolve_effective_agy_bin(explicit_agy_bin, &settings)
-        .ok_or(CliError::AgyBinaryNotFound)?;
+    let cli_proxy = args.proxy.as_deref();
 
+    if let Some(raw_provider) = args
+        .provider
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let id = liftgate_types::provider::ProviderId::try_new(raw_provider).map_err(|source| {
+            CliError::InvalidProviderId {
+                raw: raw_provider.to_owned(),
+                source,
+            }
+        })?;
+        let default_proxy = resolve_effective_agy_proxy(env_proxy.as_deref(), &settings)?;
+        let reg = liftgate_server::provider_runtime::ProviderRuntimeRegistry::load_from_dir(
+            state_paths.root(),
+            &liftgate_types::config::ModelId::fallback_primary(),
+            default_proxy,
+        )
+        .map_err(|source| CliError::ProviderRegistry { source })?;
+        let profile =
+            reg.config_snapshot()
+                .get(&id)
+                .cloned()
+                .ok_or_else(|| CliError::ProviderRegistry {
+                    source:
+                        liftgate_server::provider_runtime::ProviderRegistryError::UnknownProvider {
+                            provider_id: id.as_str().to_owned(),
+                        },
+                })?;
+        if profile.driver != liftgate_types::provider::ProviderDriverKind::AgyAcp {
+            return Err(CliError::ProviderDriverMismatch {
+                id: id.as_str().to_owned(),
+                expected: liftgate_types::provider::ProviderDriverKind::AgyAcp.as_str(),
+                actual: profile.driver.as_str(),
+            });
+        }
+        let data_dir = reg.resolved_data_dir(&profile);
+        if let Some(ref dir) = data_dir {
+            liftgate_server::agy_instances::ensure_instance_dir(dir).map_err(|source| {
+                CliError::StateIo {
+                    path: dir.clone(),
+                    source,
+                }
+            })?;
+        }
+        let extra_args =
+            liftgate_server::agy_instances::build_agy_extra_args(&profile, data_dir.as_deref());
+        let proxy = if let Some(raw) = cli_proxy {
+            resolve_effective_agy_proxy(Some(raw), &settings)?
+        } else {
+            reg.effective_proxy_for(&profile)
+        };
+        let binary_path = explicit_agy_bin
+            .and_then(|p| resolve_effective_agy_bin(Some(p), &settings))
+            .or_else(|| {
+                profile
+                    .command
+                    .as_ref()
+                    .and_then(|p| resolve_effective_agy_bin(Some(p.clone()), &settings))
+            })
+            .or_else(|| resolve_effective_agy_bin(None, &settings));
+        return Ok(AgyProviderLoginTarget {
+            provider_id: id.as_str().to_owned(),
+            binary_path,
+            data_dir,
+            extra_args,
+            proxy,
+        });
+    }
+
+    let effective_proxy =
+        resolve_effective_agy_proxy(cli_proxy.or(env_proxy.as_deref()), &settings)?;
+    let binary_path = resolve_effective_agy_bin(explicit_agy_bin, &settings);
+    Ok(AgyProviderLoginTarget {
+        provider_id: liftgate_types::provider::ProviderId::AGY.to_owned(),
+        binary_path,
+        data_dir: None,
+        extra_args: Vec::new(),
+        proxy: effective_proxy,
+    })
+}
+
+pub fn prepare_agy_terminal_spec_with_proxy(
+    agy_bin: PathBuf,
+    argv: &[OsString],
+    effective_proxy: Option<&ProxyUrl>,
+    hold_open_on_exit: bool,
+) -> TerminalLaunchSpec {
     let mut env_remove: Vec<String> = CLIENT_ENV_VARS_TO_STRIP
         .iter()
         .map(|&k| k.to_owned())
@@ -28,7 +122,7 @@ pub fn prepare_agy_terminal_spec(
         ("NO_PROXY".to_owned(), merged_no_proxy.clone()),
         ("no_proxy".to_owned(), merged_no_proxy),
     ];
-    if let Some(px) = &effective_proxy {
+    if let Some(px) = effective_proxy {
         for &k in OUTBOUND_PROXY_ENV_KEYS {
             env_set.push((k.to_owned(), px.as_str().to_owned()));
         }
@@ -38,7 +132,7 @@ pub fn prepare_agy_terminal_spec(
         }
     }
 
-    Ok(TerminalLaunchSpec {
+    TerminalLaunchSpec {
         title: "Liftgate · Antigravity CLI".to_owned(),
         program: agy_bin,
         args: argv.to_vec(),
@@ -47,7 +141,29 @@ pub fn prepare_agy_terminal_spec(
         env_remove,
         cleanup_files: Vec::new(),
         hold_open_on_exit,
-    })
+    }
+}
+
+pub fn prepare_agy_terminal_spec(
+    state_paths: &StatePaths,
+    explicit_agy_bin: Option<PathBuf>,
+    argv: &[OsString],
+    proxy_override: Option<&str>,
+    hold_open_on_exit: bool,
+) -> Result<TerminalLaunchSpec, CliError> {
+    let settings = state_paths.read_settings()?;
+    let env_proxy = std::env::var("AGY_PROXY").ok();
+    let effective_proxy =
+        resolve_effective_agy_proxy(proxy_override.or(env_proxy.as_deref()), &settings)?;
+    let agy_bin = resolve_effective_agy_bin(explicit_agy_bin, &settings)
+        .ok_or(CliError::AgyBinaryNotFound)?;
+
+    Ok(prepare_agy_terminal_spec_with_proxy(
+        agy_bin,
+        argv,
+        effective_proxy.as_ref(),
+        hold_open_on_exit,
+    ))
 }
 
 pub async fn launch_agy_login_in_terminal(
@@ -55,8 +171,8 @@ pub async fn launch_agy_login_in_terminal(
     explicit_agy_bin: Option<PathBuf>,
     args: &AgyLoginArgs,
 ) -> Result<PathBuf, CliError> {
-    let settings = state_paths.read_settings()?;
-    let agy_bin = match resolve_effective_agy_bin(explicit_agy_bin, &settings) {
+    let target = resolve_agy_login_target(state_paths, explicit_agy_bin, args)?;
+    let agy_bin = match target.binary_path {
         Some(found) => found,
         None if args.install => {
             execute_agy_install(
@@ -72,13 +188,10 @@ pub async fn launch_agy_login_in_terminal(
         None => return Err(CliError::AgyBinaryNotFound),
     };
 
-    let spec = prepare_agy_terminal_spec(
-        state_paths,
-        Some(agy_bin.clone()),
-        &[OsString::from("acp"), OsString::from("--login")],
-        args.proxy.as_deref(),
-        true,
-    )?;
+    let mut argv = vec![OsString::from("acp"), OsString::from("--login")];
+    argv.extend(target.extra_args.into_iter().map(OsString::from));
+    let spec =
+        prepare_agy_terminal_spec_with_proxy(agy_bin.clone(), &argv, target.proxy.as_ref(), true);
     spawn_in_system_terminal(state_paths, &spec)?;
     Ok(agy_bin)
 }

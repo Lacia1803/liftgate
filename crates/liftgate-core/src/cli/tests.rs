@@ -720,3 +720,82 @@ fn pi_and_dsh_subcommands_preserve_lowercase_p_for_harness_and_rewrite_session_a
         Some(Commands::Config(c)) if c.target == ConfigTarget::Dsh && !c.global
     ));
 }
+
+#[test]
+fn multi_instance_provider_and_agy_login_flags_parse() {
+    let auto_add = parse_strs(&["lg", "provider", "add", "--driver", "agy-acp"]);
+    assert!(matches!(
+        auto_add.command,
+        Some(Commands::Provider(ProviderArgs {
+            action: Some(ProviderCommand::Add(a)),
+            ..
+        })) if a.id.is_none() && a.driver.as_deref() == Some("agy-acp") && a.from.is_none() && a.data_dir.is_none()
+    ));
+
+    let custom_dir_add = parse_strs(&[
+        "lg",
+        "provider",
+        "add",
+        "work-agy",
+        "--driver",
+        "agy-acp",
+        "--data-dir",
+        "/tmp/work-agy",
+    ]);
+    assert!(matches!(
+        custom_dir_add.command,
+        Some(Commands::Provider(ProviderArgs {
+            action: Some(ProviderCommand::Add(a)),
+            ..
+        })) if a.id.as_deref() == Some("work-agy")
+            && a.driver.as_deref() == Some("agy-acp")
+            && a.data_dir == Some(PathBuf::from("/tmp/work-agy"))
+    ));
+
+    let clone_add = parse_strs(&[
+        "lg", "provider", "add", "--from", "agy", "--name", "Work Agy",
+    ]);
+    assert!(matches!(
+        clone_add.command,
+        Some(Commands::Provider(ProviderArgs {
+            action: Some(ProviderCommand::Add(a)),
+            ..
+        })) if a.id.is_none() && a.from.as_deref() == Some("agy") && a.name.as_deref() == Some("Work Agy")
+    ));
+
+    let agy_login = parse_strs(&["lg", "provider", "login", "agy-2"]);
+    assert!(matches!(
+        agy_login.command,
+        Some(Commands::Provider(ProviderArgs {
+            action: Some(ProviderCommand::Login(l)),
+            ..
+        })) if l.id == "agy-2" && !l.cli
+    ));
+
+    let codex_cli_login = parse_strs(&["lg", "provider", "login", "codex-2", "--cli"]);
+    assert!(matches!(
+        codex_cli_login.command,
+        Some(Commands::Provider(ProviderArgs {
+            action: Some(ProviderCommand::Login(l)),
+            ..
+        })) if l.id == "codex-2" && l.cli
+    ));
+
+    let purge_rm = parse_strs(&["lg", "provider", "remove", "agy-2", "--purge"]);
+    assert!(matches!(
+        purge_rm.command,
+        Some(Commands::Provider(ProviderArgs {
+            action: Some(ProviderCommand::Remove(r)),
+            ..
+        })) if r.id == "agy-2" && r.purge
+    ));
+
+    let agy_cmd_login = parse_strs(&["lg", "agy", "login", "--provider", "agy-2"]);
+    assert!(matches!(
+        agy_cmd_login.command,
+        Some(Commands::Agy(AgyArgs {
+            action: Some(AgyCommand::Login(l)),
+            ..
+        })) if l.provider.as_deref() == Some("agy-2")
+    ));
+}

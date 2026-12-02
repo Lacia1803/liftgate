@@ -164,6 +164,10 @@ pub struct AgyLoginArgs {
     /// Do not restart a running managed background gateway after signing in.
     #[arg(long)]
     pub no_restart: bool,
+
+    /// Target a specific `agy-acp` provider instance (defaults to `agy`).
+    #[arg(short = 'P', long, value_name = "PROVIDER_ID")]
+    pub provider: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
@@ -435,7 +439,17 @@ pub enum ProviderCommand {
 
     /// Remove a custom provider, or reset a built-in one to defaults, and forget its stored key.
     #[command(visible_aliases = ["rm", "delete"])]
-    Remove(ProviderIdArg),
+    Remove(ProviderRemoveArgs),
+}
+
+#[derive(Clone, Debug, Args)]
+pub struct ProviderRemoveArgs {
+    /// Provider id (`agy`, `openai`, `anthropic`, `gemini`, `codex-app-server`, `grok-acp`, or a custom id).
+    pub id: String,
+
+    /// Also delete the managed isolated profile directory under `~/.liftgate/providers/<id>/`.
+    #[arg(long)]
+    pub purge: bool,
 }
 
 #[derive(Clone, Debug, Args)]
@@ -452,12 +466,16 @@ pub struct ProviderOptionalIdArg {
 
 #[derive(Clone, Debug, Args)]
 pub struct ProviderAddArgs {
-    /// Provider id slug (built-in `openai`, `anthropic`, `gemini`, `codex-app-server`, `grok-acp`, or a custom id such as `my-vllm`).
-    pub id: String,
+    /// Provider id slug (built-in `openai`, `anthropic`, `gemini`, `codex-app-server`, `grok-acp`, or a custom id; omit with `--driver` or `--from` to auto-generate).
+    pub id: Option<String>,
 
     /// Wire driver for custom ids: `openai` (Responses), `anthropic` (Messages), `gemini`, `codex-app-server`, `grok-acp`, or `agy-acp`.
     #[arg(long)]
     pub driver: Option<String>,
+
+    /// Clone settings from an existing provider instance (excluding stored keys and data directory).
+    #[arg(long, value_name = "PROVIDER_ID")]
+    pub from: Option<String>,
 
     /// Friendly display name.
     #[arg(long)]
@@ -499,6 +517,10 @@ pub struct ProviderAddArgs {
     #[arg(long)]
     pub bin: Option<PathBuf>,
 
+    /// Custom isolated state directory override for stateful CLI instances (`agy-acp`, `codex-app-server`, `grok-acp`).
+    #[arg(long, value_name = "DIR")]
+    pub data_dir: Option<PathBuf>,
+
     /// Optimization preset for this provider (`optimized`, `passthrough`, or `inherit` the global one).
     #[arg(long)]
     pub opt: Option<String>,
@@ -510,12 +532,16 @@ pub struct ProviderAddArgs {
 
 #[derive(Clone, Debug, Args)]
 pub struct ProviderLoginArgs {
-    /// Provider id to store a key for.
+    /// Provider id to store a key or run CLI sign-in for.
     pub id: String,
 
     /// Bind the key to an environment variable instead of storing it (e.g. `OPENAI_API_KEY`).
     #[arg(long, value_name = "VAR")]
     pub env: Option<String>,
+
+    /// Run interactive CLI sign-in (`agy acp --login` or `codex login`) instead of storing an API key.
+    #[arg(long)]
+    pub cli: bool,
 
     /// Skip the connectivity test after storing the key.
     #[arg(long)]

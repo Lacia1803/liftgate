@@ -38,11 +38,36 @@ fn read_secret(input: SecretInput) -> Result<String, CliError> {
     Ok(secret)
 }
 
-fn readiness_hint(id: &ProviderId, readiness: Option<ProviderReadiness>) -> Option<String> {
+fn readiness_hint(
+    id: &ProviderId,
+    readiness: Option<ProviderReadiness>,
+    profile: Option<&ProviderProfileConfig>,
+    is_new: bool,
+) -> Option<String> {
+    if is_new
+        && let Some(p) = profile
+        && p.driver == ProviderDriverKind::AgyAcp
+        && (p.uses_default_isolated_dir() || p.explicit_data_dir().is_some())
+    {
+        return Some(format!(
+            "Sign in to this instance with `lg provider login {id}`."
+        ));
+    }
     match readiness? {
-        ProviderReadiness::MissingCredentials => Some(format!(
-            "`{id}` has no API key yet: run `lg provider login {id}`."
-        )),
+        ProviderReadiness::MissingCredentials => {
+            if let Some(p) = profile
+                && p.driver == ProviderDriverKind::CodexAppServer
+                && (p.uses_default_isolated_dir() || p.explicit_data_dir().is_some())
+            {
+                Some(format!(
+                    "`{id}` has no credentials yet: run `lg provider login {id} --cli` or `lg provider login {id}`."
+                ))
+            } else {
+                Some(format!(
+                    "`{id}` has no API key yet: run `lg provider login {id}`."
+                ))
+            }
+        }
         ProviderReadiness::Disabled => Some(format!(
             "`{id}` is disabled: run `lg provider enable {id}`."
         )),
@@ -84,20 +109,73 @@ pub(super) async fn add_provider(
     secret: SecretInput,
 ) -> Result<ProviderMutationReport, CliError> {
     link.require_local()?;
-    let id = parse_provider_id(&args.id)?;
     let reg = load_local_registry(state_paths)?;
+    let cloned_from = match args
+        .from
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw_from) => {
+            let from_id = parse_provider_id(raw_from)?;
+            let mut src = reg
+                .config_snapshot()
+                .get(&from_id)
+                .cloned()
+                .ok_or_else(|| unknown_provider(&from_id))?;
+            src.data_dir = None;
+            Some(src)
+        }
+        None => None,
+    };
+
+    let explicit_driver = args
+        .driver
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|raw| {
+            ProviderDriverKind::from_slug(raw).ok_or_else(|| CliError::UnknownProviderDriver {
+                raw: raw.to_owned(),
+            })
+        })
+        .transpose()?;
+
+    let id = match args.id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => parse_provider_id(raw)?,
+        None => {
+            let driver = explicit_driver
+                .or_else(|| cloned_from.as_ref().map(|p| p.driver))
+                .ok_or(CliError::ProviderAddNeedsIdOrDriver)?;
+            reg.next_default_instance_id(driver)
+        }
+    };
+
     let existing = reg.config_snapshot().get(&id).cloned();
     let is_new = existing.is_none();
     let mut profile = match existing {
         Some(mut profile) => {
-            if args.driver.is_some() {
-                profile.driver = driver_for(&id, args.driver.as_deref())?;
+            if let Some(driver) = explicit_driver {
+                profile.driver = driver;
             }
             profile
         }
-        None => {
-            ProviderProfileConfig::builtin(id.clone(), driver_for(&id, args.driver.as_deref())?)
-        }
+        None => match cloned_from {
+            Some(mut src) => {
+                src.id = id.clone();
+                if let Some(driver) = explicit_driver {
+                    src.driver = driver;
+                }
+                src.display_name = src.driver.default_instance_display_name(&id);
+                src
+            }
+            None => {
+                let driver = driver_for(&id, args.driver.as_deref())?;
+                let mut profile = ProviderProfileConfig::builtin(id.clone(), driver);
+                profile.display_name = driver.default_instance_display_name(&id);
+                profile
+            }
+        },
     };
 
     if let Some(name) = args
@@ -127,6 +205,9 @@ pub(super) async fn add_provider(
     }
     if let Some(bin) = args.bin {
         profile.command = Some(bin);
+    }
+    if let Some(dir) = args.data_dir {
+        profile.data_dir = Some(dir);
     }
     if let Some(raw) = args
         .proxy
@@ -168,6 +249,7 @@ pub(super) async fn add_provider(
         None
     };
 
+    let saved_profile = profile.clone();
     reg.upsert_provider(profile, secret_to_store)
         .map_err(registry_error)?;
     if args.make_active {
@@ -183,7 +265,7 @@ pub(super) async fn add_provider(
         provider_id: id.as_str().to_owned(),
         active_provider: reg.active_provider().as_str().to_owned(),
         sync,
-        hint: readiness_hint(&id, reg.readiness(&id)),
+        hint: readiness_hint(&id, reg.readiness(&id), Some(&saved_profile), is_new),
     })
 }
 
@@ -202,9 +284,115 @@ pub(super) async fn login_provider(
         .cloned()
         .ok_or_else(|| unknown_provider(&id))?;
     if profile.driver == ProviderDriverKind::AgyAcp {
-        return Err(CliError::ProviderUsesCliLogin {
-            id: id.as_str().to_owned(),
-            command: "lg agy login",
+        let settings = state_paths.read_settings()?;
+        let data_dir = reg.resolved_data_dir(&profile);
+        if let Some(ref dir) = data_dir {
+            liftgate_server::agy_instances::ensure_instance_dir(dir).map_err(|source| {
+                CliError::StateIo {
+                    path: dir.clone(),
+                    source,
+                }
+            })?;
+        }
+        let agy_bin = profile
+            .command
+            .as_ref()
+            .and_then(|p| resolve_effective_agy_bin(Some(p.clone()), &settings))
+            .or_else(|| resolve_effective_agy_bin(None, &settings))
+            .ok_or(CliError::AgyBinaryNotFound)?;
+        let extra_args =
+            liftgate_server::agy_instances::build_agy_extra_args(&profile, data_dir.as_deref());
+        let mut argv = vec![
+            std::ffi::OsString::from("acp"),
+            std::ffi::OsString::from("--login"),
+        ];
+        argv.extend(extra_args.into_iter().map(std::ffi::OsString::from));
+        let proxy = reg.effective_proxy_for(&profile);
+        let code =
+            crate::agy_manager::spawn_interactive_agy(&agy_bin, &argv, proxy.as_ref()).await?;
+        if code != 0 {
+            return Err(CliError::ProviderCliLoginFailed {
+                id: id.as_str().to_owned(),
+                exit_code: code,
+            });
+        }
+        let sync = link.sync_local_change().await;
+        let test = if args.no_test {
+            None
+        } else {
+            Some(probe_one(link, Some(&reg), state_paths, &id).await)
+        };
+        return Ok(ProviderLoginReport {
+            provider_id: id.as_str().to_owned(),
+            auth_source: if data_dir.is_some() {
+                "isolated agy login".to_owned()
+            } else {
+                "agy login".to_owned()
+            },
+            sync,
+            test,
+        });
+    }
+    if args.cli {
+        if profile.driver != ProviderDriverKind::CodexAppServer {
+            return Err(CliError::ProviderCliLoginUnsupported {
+                id: id.as_str().to_owned(),
+                driver: profile.driver.as_str(),
+            });
+        }
+        let data_dir = reg.resolved_data_dir(&profile);
+        if let Some(ref dir) = data_dir {
+            liftgate_server::agy_instances::ensure_instance_dir(dir).map_err(|source| {
+                CliError::StateIo {
+                    path: dir.clone(),
+                    source,
+                }
+            })?;
+        }
+        let resolved = crate::harness::resolve_codex_command(profile.command.as_deref())?;
+        let mut cmd = tokio::process::Command::new(&resolved.program);
+        cmd.args(&resolved.prefix_args)
+            .arg("login")
+            .stdin(std::process::Stdio::inherit())
+            .stdout(std::process::Stdio::inherit())
+            .stderr(std::process::Stdio::inherit());
+        if let Some(ref dir) = data_dir {
+            cmd.env("CODEX_HOME", dir);
+        }
+        if let Some(px) = reg.effective_proxy_for(&profile) {
+            for &key in liftgate_server::platform::OUTBOUND_PROXY_ENV_KEYS {
+                cmd.env(key, px.as_str());
+            }
+        }
+        let status = cmd
+            .status()
+            .await
+            .map_err(|source| CliError::HarnessSpawn {
+                tool: "codex",
+                path: resolved.program,
+                source,
+            })?;
+        if !status.success() {
+            return Err(CliError::ProviderCliLoginFailed {
+                id: id.as_str().to_owned(),
+                exit_code: status.code().unwrap_or(1),
+            });
+        }
+        let sync = link.sync_local_change().await;
+        let test = if args.no_test {
+            None
+        } else {
+            Some(probe_one(link, Some(&reg), state_paths, &id).await)
+        };
+        return Ok(ProviderLoginReport {
+            provider_id: id.as_str().to_owned(),
+            auth_source: if data_dir.is_some() {
+                "isolated codex login".to_owned()
+            } else {
+                "codex login".to_owned()
+            },
+            sync,
+            test,
         });
     }
     let secret_to_store = match args.env.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -254,13 +442,15 @@ pub(super) async fn logout_provider(
     }
     reg.upsert_provider(profile, Some(String::new()))
         .map_err(registry_error)?;
+    let readiness = reg.readiness(&id);
+    let profile_after = reg.config_snapshot().get(&id).cloned();
     let sync = link.sync_local_change().await;
     Ok(ProviderMutationReport {
         headline: format!("Forgot the stored API key of `{id}`"),
         provider_id: id.as_str().to_owned(),
         active_provider: reg.active_provider().as_str().to_owned(),
         sync,
-        hint: readiness_hint(&id, reg.readiness(&id)),
+        hint: readiness_hint(&id, readiness, profile_after.as_ref(), false),
     })
 }
 
@@ -284,18 +474,19 @@ pub(super) async fn use_provider(
             provider_id: id.as_str().to_owned(),
             active_provider: snap.active_provider,
             sync: GatewaySync::Remote,
-            hint: readiness_hint(&id, readiness),
+            hint: readiness_hint(&id, readiness, None, false),
         });
     }
     let reg = load_local_registry(state_paths)?;
     reg.set_active_provider(&id).map_err(registry_error)?;
+    let profile_after = reg.config_snapshot().get(&id).cloned();
     let sync = link.sync_local_change().await;
     Ok(ProviderMutationReport {
         headline,
         provider_id: id.as_str().to_owned(),
         active_provider: id.as_str().to_owned(),
         sync,
-        hint: readiness_hint(&id, reg.readiness(&id)),
+        hint: readiness_hint(&id, reg.readiness(&id), profile_after.as_ref(), false),
     })
 }
 
@@ -310,6 +501,7 @@ pub(super) async fn set_enabled(
     let reg = load_local_registry(state_paths)?;
     reg.set_provider_enabled(&id, enabled)
         .map_err(registry_error)?;
+    let profile_after = reg.config_snapshot().get(&id).cloned();
     let sync = link.sync_local_change().await;
     Ok(ProviderMutationReport {
         headline: if enabled {
@@ -321,7 +513,7 @@ pub(super) async fn set_enabled(
         active_provider: reg.active_provider().as_str().to_owned(),
         sync,
         hint: if enabled {
-            readiness_hint(&id, reg.readiness(&id))
+            readiness_hint(&id, reg.readiness(&id), profile_after.as_ref(), false)
         } else {
             None
         },
@@ -331,14 +523,52 @@ pub(super) async fn set_enabled(
 pub(super) async fn remove_provider(
     state_paths: &StatePaths,
     link: &GatewayLink,
-    raw_id: &str,
+    args: ProviderRemoveArgs,
 ) -> Result<ProviderMutationReport, CliError> {
     link.require_local()?;
-    let id = parse_provider_id(raw_id)?;
+    let id = parse_provider_id(&args.id)?;
     let reg = load_local_registry(state_paths)?;
     let is_builtin = ProviderId::is_builtin_id_or_alias(id.as_str());
+    let prior_profile = reg.config_snapshot().get(&id).cloned();
+    let explicit_dir = prior_profile
+        .as_ref()
+        .and_then(|p| p.explicit_data_dir().map(std::path::Path::to_path_buf));
+    let managed_dir = prior_profile.as_ref().and_then(|p| {
+        if p.explicit_data_dir().is_none() {
+            reg.default_instance_data_dir(p.driver, &id)
+        } else {
+            None
+        }
+    });
     if !reg.remove_provider(&id).map_err(registry_error)? {
         return Err(unknown_provider(&id));
+    }
+    let mut hint = None;
+    if !is_builtin {
+        if let Some(dir) = managed_dir {
+            if args.purge {
+                if let Err(err) = std::fs::remove_dir_all(&dir)
+                    && err.kind() != std::io::ErrorKind::NotFound
+                {
+                    return Err(CliError::StateIo {
+                        path: dir,
+                        source: err,
+                    });
+                }
+            } else if dir.exists() {
+                hint = Some(format!(
+                    "Isolated profile data remains at `{}` (re-run with `--purge` or delete it manually).",
+                    dir.display()
+                ));
+            }
+        } else if let Some(dir) = explicit_dir
+            && dir.exists()
+        {
+            hint = Some(format!(
+                "Custom data directory `{}` was left untouched; delete it manually if no longer needed.",
+                dir.display()
+            ));
+        }
     }
     let sync = link.sync_local_change().await;
     Ok(ProviderMutationReport {
@@ -350,6 +580,6 @@ pub(super) async fn remove_provider(
         provider_id: id.as_str().to_owned(),
         active_provider: reg.active_provider().as_str().to_owned(),
         sync,
-        hint: None,
+        hint,
     })
 }

@@ -15,7 +15,7 @@ use liftgate_core::{
         AgyAuthStatus, AgyInstallOutcome, AgyInstallStatus, AgyUpdateOutcome, AgyUpdateStatus,
         execute_agy_auto_update, execute_agy_install_with_progress,
         execute_agy_update_with_progress, execute_proxy, inspect_agy_status, probe_agy_auth,
-        run_agy_passthrough, spawn_interactive_agy,
+        resolve_agy_login_target, run_agy_passthrough, spawn_interactive_agy,
     },
     auto_update::{
         apply_interval_change, apply_targets_toggle, execute_manual_auto_update_run,
@@ -43,10 +43,7 @@ use liftgate_core::{
         GatewaySync, ProviderCommandOutcome, ProviderDetailReport, ProviderListReport,
         ProviderTestRow, RegistrySource, SecretInput, execute_provider_command,
     },
-    state::{
-        DaemonState, EffectiveTargetMode, StatePaths, resolve_effective_agy_bin,
-        resolve_effective_agy_proxy, resolve_effective_target_mode,
-    },
+    state::{DaemonState, EffectiveTargetMode, StatePaths, resolve_effective_target_mode},
     upgrade::{TransferProgress, execute_upgrade_with_progress},
 };
 use liftgate_types::telemetry::{ProviderReadiness, TaskPhase, TaskProtocol};

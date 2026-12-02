@@ -23,7 +23,9 @@ use liftgate_types::telemetry::{
 };
 use serde::Serialize;
 
-use crate::cli::{ProviderAddArgs, ProviderCommand, ProviderLoginArgs, ProviderOptArgs};
+use crate::cli::{
+    ProviderAddArgs, ProviderCommand, ProviderLoginArgs, ProviderOptArgs, ProviderRemoveArgs,
+};
 use crate::client::GatewayClient;
 use crate::daemon::{is_pid_alive, resolve_client_api_key};
 use crate::error::{CliError, GatewayTransportError};
@@ -269,8 +271,8 @@ pub async fn execute_provider_command(
         Some(ProviderCommand::Opt(args)) => Ok(ProviderCommandOutcome::Opt(
             set_optimization(state_paths, &link, args).await?,
         )),
-        Some(ProviderCommand::Remove(arg)) => Ok(ProviderCommandOutcome::Mutated(
-            remove_provider(state_paths, &link, &arg.id).await?,
+        Some(ProviderCommand::Remove(args)) => Ok(ProviderCommandOutcome::Mutated(
+            remove_provider(state_paths, &link, args).await?,
         )),
     }
 }

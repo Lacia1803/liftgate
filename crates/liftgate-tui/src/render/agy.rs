@@ -395,14 +395,8 @@ pub async fn run_agy_login(
     explicit_agy_bin: Option<PathBuf>,
     args: AgyLoginArgs,
 ) -> Result<i32, CliError> {
-    let settings = state_paths.read_settings()?;
-    let cli_proxy = args
-        .proxy
-        .clone()
-        .or_else(|| std::env::var("AGY_PROXY").ok());
-    let effective_proxy = resolve_effective_agy_proxy(cli_proxy.as_deref(), &settings)?;
-
-    let agy_bin = match resolve_effective_agy_bin(explicit_agy_bin, &settings) {
+    let target = resolve_agy_login_target(state_paths, explicit_agy_bin, &args)?;
+    let agy_bin = match target.binary_path {
         Some(found) => found,
         None => {
             if args.install || prompt_install_missing_agy()? {
@@ -426,33 +420,49 @@ pub async fn run_agy_login(
         Tone::Action,
         "Launching official Antigravity Google Sign-In (`agy acp --login`)…",
     );
-    if let Some(p) = &effective_proxy {
+    ui::kv("Provider", &target.provider_id);
+    if let Some(dir) = &target.data_dir {
+        ui::kv("Profile dir", &dir.display().to_string());
+    }
+    if let Some(p) = &target.proxy {
         ui::kv("Forced Proxy", &p.redacted_display());
     }
 
-    let exit_code = spawn_interactive_agy(
-        &agy_bin,
-        &[OsString::from("acp"), OsString::from("--login")],
-        effective_proxy.as_ref(),
-    )
-    .await?;
+    let mut argv = vec![OsString::from("acp"), OsString::from("--login")];
+    argv.extend(target.extra_args.into_iter().map(OsString::from));
+    let exit_code = spawn_interactive_agy(&agy_bin, &argv, target.proxy.as_ref()).await?;
 
     if exit_code == 0 {
-        let auth = probe_agy_auth(state_paths, &agy_bin, effective_proxy.as_ref()).await;
-        if let AgyAuthStatus::SignedIn { model_count, .. } = auth {
+        if target.data_dir.is_some() {
             ui::headline(
                 Tone::Ok,
-                &format!("Signed in successfully ({model_count} Antigravity models available)"),
+                &format!("Signed in to `{}` (isolated profile)", target.provider_id),
             );
-            if !args.no_restart
-                && let Some(d) = state_paths.read_daemon()?
-                && is_pid_alive(d.pid)
-            {
-                let _ = restart_daemon(state_paths, RestartArgs::default()).await?;
-                ui::note(
+            ui::cmd_hint(
+                "Verify account models via gateway",
+                &format!(
+                    "{} provider test {}",
+                    invoked_bin_name(),
+                    target.provider_id
+                ),
+            );
+        } else {
+            let auth = probe_agy_auth(state_paths, &agy_bin, target.proxy.as_ref()).await;
+            if let AgyAuthStatus::SignedIn { model_count, .. } = auth {
+                ui::headline(
                     Tone::Ok,
-                    "Restarted background gateway to refresh authenticated model catalog.",
+                    &format!("Signed in successfully ({model_count} Antigravity models available)"),
                 );
+                if !args.no_restart
+                    && let Some(d) = state_paths.read_daemon()?
+                    && is_pid_alive(d.pid)
+                {
+                    let _ = restart_daemon(state_paths, RestartArgs::default()).await?;
+                    ui::note(
+                        Tone::Ok,
+                        "Restarted background gateway to refresh authenticated model catalog.",
+                    );
+                }
             }
         }
     }

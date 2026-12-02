@@ -2,7 +2,7 @@ use super::*;
 
 pub async fn run_provider(state_paths: &StatePaths, args: ProviderArgs) -> Result<(), CliError> {
     let ProviderArgs { action, json } = args;
-    let secret = provider_secret_input(action.as_ref())?;
+    let secret = provider_secret_input(state_paths, action.as_ref())?;
     let outcome = execute_provider_command(state_paths, action, secret).await?;
     if json {
         let rendered = match &outcome {
@@ -180,9 +180,32 @@ pub async fn run_provider(state_paths: &StatePaths, args: ProviderArgs) -> Resul
 }
 
 /// Hidden terminal prompt for `login` / `add --api-key-stdin`; piped input is read by the engine.
-fn provider_secret_input(action: Option<&ProviderCommand>) -> Result<SecretInput, CliError> {
+fn provider_secret_input(
+    state_paths: &StatePaths,
+    action: Option<&ProviderCommand>,
+) -> Result<SecretInput, CliError> {
     let needs_secret = match action {
-        Some(ProviderCommand::Login(args)) => args.env.is_none(),
+        Some(ProviderCommand::Login(args)) => {
+            if args.env.is_some() || args.cli {
+                false
+            } else {
+                let is_agy_driver = liftgate_types::provider::ProviderId::try_new(&args.id)
+                    .ok()
+                    .and_then(|id| {
+                        let reg = liftgate_server::provider_runtime::ProviderRuntimeRegistry::load_from_dir(
+                            state_paths.root(),
+                            &liftgate_types::config::ModelId::fallback_primary(),
+                            None,
+                        )
+                        .ok()?;
+                        reg.profile(&id).map(|p| {
+                            p.driver == liftgate_types::provider::ProviderDriverKind::AgyAcp
+                        })
+                    })
+                    .unwrap_or(false);
+                !is_agy_driver
+            }
+        }
         Some(ProviderCommand::Add(args)) => args.api_key_stdin,
         _ => false,
     };
@@ -191,7 +214,7 @@ fn provider_secret_input(action: Option<&ProviderCommand>) -> Result<SecretInput
     }
     let id = match action {
         Some(ProviderCommand::Login(args)) => args.id.as_str(),
-        Some(ProviderCommand::Add(args)) => args.id.as_str(),
+        Some(ProviderCommand::Add(args)) => args.id.as_deref().unwrap_or("provider"),
         _ => "provider",
     };
     let secret = ui::prompt_hidden(&format!("API key for `{id}` (input hidden): "))
@@ -264,11 +287,10 @@ fn render_provider_list(report: &ProviderListReport, bin: &str) {
             ui::dim_cell(format!("{kind} · {}", p.driver.as_str())),
             Cell::new(&p.default_model),
             readiness_cell(p.status, &p.auth_source),
-            ui::dim_cell(
-                p.endpoint
-                    .clone()
-                    .unwrap_or_else(|| "local CLI (stdio)".to_owned()),
-            ),
+            ui::dim_cell(p.endpoint.clone().unwrap_or_else(|| match &p.data_dir {
+                Some(dir) => format!("isolated: {dir}"),
+                None => "local CLI (stdio)".to_owned(),
+            })),
         ]);
     }
     println!("{table}");
@@ -312,6 +334,9 @@ fn render_provider_detail(report: &ProviderDetailReport) {
             "Executable",
             report.command.as_deref().unwrap_or("(default)"),
         ),
+    }
+    if let Some(dir) = &p.data_dir {
+        ui::kv("Profile dir", dir);
     }
     ui::kv("Credentials", &p.auth_source);
     ui::kv("Default model", &p.default_model);
@@ -391,6 +416,23 @@ fn render_provider_detail(report: &ProviderDetailReport) {
     );
     ui::kv_accent("OpenAI SDK", &report.usage.openai_base_url);
     ui::kv_accent("Anthropic SDK", &report.usage.anthropic_base_url);
+    if p.isolated_state {
+        match p.driver {
+            liftgate_types::provider::ProviderDriverKind::AgyAcp => {
+                ui::cmd_hint(
+                    "Sign in to this isolated instance",
+                    &format!("lg provider login {}", p.id),
+                );
+            }
+            liftgate_types::provider::ProviderDriverKind::CodexAppServer => {
+                ui::cmd_hint(
+                    "Sign in to this isolated instance",
+                    &format!("lg provider login {} --cli", p.id),
+                );
+            }
+            _ => {}
+        }
+    }
 }
 
 fn render_provider_test_row(row: &ProviderTestRow) {

@@ -41,14 +41,19 @@ pub(super) async fn probe_one(
             "registry unavailable".to_owned(),
         );
     };
-    let is_agy = reg
+    let agy_profile = reg
         .config_snapshot()
         .get(id)
-        .is_some_and(|p| p.driver == ProviderDriverKind::AgyAcp);
-    if is_agy {
+        .filter(|p| p.driver == ProviderDriverKind::AgyAcp)
+        .cloned();
+    if let Some(profile) = agy_profile {
         // Without a running gateway there is no `agy acp` process to ask; check discovery only.
         let settings = state_paths.read_settings().unwrap_or_default();
-        return match resolve_effective_agy_bin(None, &settings) {
+        let bin = profile
+            .command
+            .and_then(|p| resolve_effective_agy_bin(Some(p), &settings))
+            .or_else(|| resolve_effective_agy_bin(None, &settings));
+        return match bin {
             Some(bin) => ProviderTestRow {
                 provider_id: id.as_str().to_owned(),
                 ok: true,

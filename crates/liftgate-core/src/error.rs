@@ -343,6 +343,24 @@ pub enum CliError {
     #[error("custom provider `{id}` needs a wire driver")]
     CustomProviderNeedsDriver { id: String },
 
+    #[error(
+        "new provider requires either `<id>` with `--driver`, `--driver <driver>`, or `--from <provider_id>`"
+    )]
+    ProviderAddNeedsIdOrDriver,
+
+    #[error("provider `{id}` uses driver `{actual}`, expected `{expected}`")]
+    ProviderDriverMismatch {
+        id: String,
+        expected: &'static str,
+        actual: &'static str,
+    },
+
+    #[error("CLI sign-in for provider `{id}` exited with status {exit_code}")]
+    ProviderCliLoginFailed { id: String, exit_code: i32 },
+
+    #[error("provider `{id}` (`{driver}`) does not support `--cli` sign-in")]
+    ProviderCliLoginUnsupported { id: String, driver: &'static str },
+
     #[error("invalid optimization mode `{raw}`")]
     InvalidOptimizationMode { raw: String },
 
@@ -722,7 +740,9 @@ pub fn recovery_hint_for_error(err: &CliError, bin: &str) -> Option<String> {
                     .to_owned()
             }
         }),
-        CliError::UnknownProviderDriver { .. } | CliError::CustomProviderNeedsDriver { .. } => {
+        CliError::UnknownProviderDriver { .. }
+        | CliError::CustomProviderNeedsDriver { .. }
+        | CliError::ProviderAddNeedsIdOrDriver => {
             Some(format!(
                 "Pass `--driver openai|anthropic|gemini|codex-app-server|grok-acp|agy-acp`, e.g. `{bin} provider add my-vllm --driver openai --endpoint http://127.0.0.1:8000/v1`."
             ))
