@@ -1,10 +1,41 @@
-import type { ProviderReadiness, ProviderTelemetrySummary } from "@/types/telemetry";
+import type { ProviderDriverKind, ProviderReadiness, ProviderTelemetrySummary } from "@/types/telemetry";
 
 export interface ProviderMeta {
   id: string;
   label: string;
   short: string;
   color: string;
+}
+
+const DRIVER_LABELS: Readonly<Record<string, string>> = {
+  agy_acp: "Antigravity ACP",
+  openai_responses: "OpenAI Responses",
+  anthropic_messages: "Anthropic Messages",
+  google_gemini: "Google Gemini",
+  codex_app_server: "Codex App-Server",
+  grok_acp: "Grok ACP",
+};
+
+const CANONICAL_DRIVER_ORDER: readonly string[] = [
+  "agy_acp",
+  "openai_responses",
+  "anthropic_messages",
+  "google_gemini",
+  "codex_app_server",
+  "grok_acp",
+];
+
+const BUILTIN_IDS: ReadonlySet<string> = new Set([
+  "agy",
+  "openai",
+  "anthropic",
+  "gemini",
+  "codex-app-server",
+  "grok-acp",
+]);
+
+export function driverLabel(driver: ProviderDriverKind): string {
+  return DRIVER_LABELS[driver] ?? driver;
 }
 
 const KNOWN_PROVIDERS: Readonly<Record<string, ProviderMeta>> = {
@@ -47,6 +78,23 @@ export function sortProviderIds(ids: readonly string[]): string[] {
     if (ia !== -1) return -1;
     if (ib !== -1) return 1;
     return a.localeCompare(b);
+  });
+}
+
+export function sortProviders(providers: readonly ProviderTelemetrySummary[]): ProviderTelemetrySummary[] {
+  return [...providers].sort((a, b) => {
+    const da = CANONICAL_DRIVER_ORDER.indexOf(a.driver);
+    const db = CANONICAL_DRIVER_ORDER.indexOf(b.driver);
+    if (da !== -1 && db !== -1 && da !== db) return da - db;
+    if (da !== -1 && db === -1) return -1;
+    if (da === -1 && db !== -1) return 1;
+    if (da === -1 && db === -1 && a.driver !== b.driver) return a.driver.localeCompare(b.driver);
+
+    const aBuiltin = a.is_builtin ?? a.builtin ?? BUILTIN_IDS.has(a.id);
+    const bBuiltin = b.is_builtin ?? b.builtin ?? BUILTIN_IDS.has(b.id);
+    if (aBuiltin !== bBuiltin) return aBuiltin ? -1 : 1;
+    if (a.active !== b.active) return a.active ? -1 : 1;
+    return a.id.localeCompare(b.id);
   });
 }
 

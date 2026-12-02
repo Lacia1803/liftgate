@@ -1,6 +1,6 @@
 import * as React from "react";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { CircleAlert, CircleCheck, ExternalLink, Pencil, Play, Plus, Star } from "lucide-react";
+import { CircleAlert, CircleCheck, CopyPlus, ExternalLink, Pencil, Play, Plus, Star } from "lucide-react";
 import { CodeBlock } from "@/components/CodeBlock";
 import { CopyButton } from "@/components/CopyButton";
 import { type EditorTarget, ProviderEditor, type RemovalAction } from "@/components/ProviderEditor";
@@ -21,7 +21,7 @@ import { useGateway } from "@/hooks/gateway";
 import { errorMessage } from "@/lib/api";
 import { formatNumber, formatUsd } from "@/lib/format";
 import { useI18n } from "@/lib/i18n";
-import { isStatefulProvider, providerMeta, providerReadiness, sortProviderIds } from "@/lib/provider";
+import { driverLabel, isStatefulProvider, providerMeta, providerReadiness, sortProviders } from "@/lib/provider";
 import type {
   OptimizationMode,
   OptimizationPolicy,
@@ -67,7 +67,7 @@ function KindLine({ p }: { p: ProviderTelemetrySummary }): React.JSX.Element {
   const t = m.providers;
   return (
     <span className="text-[11.5px] text-fg-3" title={p.driver}>
-      {isStatefulProvider(p) ? t.kind.stateful : t.kind.http}
+      {driverLabel(p.driver)} · {isStatefulProvider(p) ? t.kind.stateful : t.kind.http}
     </span>
   );
 }
@@ -81,6 +81,7 @@ function ProviderCard({
   onMakeDefault,
   onTest,
   onEdit,
+  onDuplicate,
   onToggle,
 }: {
   p: ProviderTelemetrySummary;
@@ -91,6 +92,7 @@ function ProviderCard({
   onMakeDefault: () => void;
   onTest: () => void;
   onEdit: () => void;
+  onDuplicate: () => void;
   onToggle: (enabled: boolean) => void;
 }): React.JSX.Element {
   const { m } = useI18n();
@@ -100,6 +102,12 @@ function ProviderCard({
   const blocked = readiness === "missing_credentials" || readiness === "disabled" ? readiness : null;
   const launch = `lg cx -P ${p.id}`;
   const baseUrl = `${origin}/p/${p.id}/v1`;
+  const isolatedLoginCmd =
+    p.isolated_state && p.driver === "agy_acp"
+      ? `lg provider login ${p.id}`
+      : p.isolated_state && p.driver === "codex_app_server"
+        ? `lg provider login ${p.id} --cli`
+        : null;
 
   return (
     <section className="lg-card flex min-w-0 flex-col" data-active={p.active || undefined}>
@@ -143,10 +151,26 @@ function ProviderCard({
           </dd>
           <dt className="text-fg-3">{t.credentials}</dt>
           <dd className="lg-num m-0 truncate text-fg-2">{p.auth_source}</dd>
+          {p.data_dir && (
+            <>
+              <dt className="text-fg-3">{t.profileDir}</dt>
+              <dd className="lg-num m-0 truncate text-fg-2" title={p.data_dir}>
+                {p.data_dir}
+              </dd>
+            </>
+          )}
         </dl>
 
         {readiness === "missing_credentials" && (
-          <p className="lg-hint m-0 [overflow-wrap:anywhere]">{t.needsKey(<code>lg provider login {p.id}</code>)}</p>
+          <p className="lg-hint m-0 [overflow-wrap:anywhere]">
+            {t.needsKey(<code>{isolatedLoginCmd ?? `lg provider login ${p.id}`}</code>)}
+          </p>
+        )}
+        {isolatedLoginCmd && readiness !== "missing_credentials" && (
+          <div className="lg-hint m-0 flex items-center justify-between gap-2 [overflow-wrap:anywhere]">
+            <span>{t.isolatedLoginHint(<code>{isolatedLoginCmd}</code>)}</span>
+            <CopyButton value={isolatedLoginCmd} title={isolatedLoginCmd} />
+          </div>
         )}
         {readiness === "disabled" && (
           <p className="lg-hint m-0 [overflow-wrap:anywhere]">{t.enableHint(<code>lg provider enable {p.id}</code>)}</p>
@@ -196,6 +220,10 @@ function ProviderCard({
             <Pencil />
             {t.edit}
           </Button>
+          <Button size="sm" variant="ghost" disabled={busy} onClick={onDuplicate}>
+            <CopyPlus />
+            {t.addInstance}
+          </Button>
           <span className="ml-auto inline-flex items-center gap-1">
             {usage && usage.calls > 0 && (
               <span className="lg-num mr-1 text-[11.5px] text-fg-3">
@@ -221,11 +249,7 @@ export function ProvidersView(): React.JSX.Element {
   const [editor, setEditor] = useState<EditorTarget | null>(null);
   const flashTimer = useRef<number | null>(null);
 
-  const providers = useMemo(() => {
-    const list = snapshot?.providers ?? [];
-    const order = sortProviderIds(list.map((p) => p.id));
-    return [...list].sort((a, b) => order.indexOf(a.id) - order.indexOf(b.id));
-  }, [snapshot?.providers]);
+  const providers = useMemo(() => sortProviders(snapshot?.providers ?? []), [snapshot?.providers]);
   const active = providers.find((p) => p.active) ?? null;
   const optMode: OptimizationMode = snapshot?.optimization_mode ?? "optimized";
   const policy = snapshot?.optimization_policy;
@@ -519,6 +543,7 @@ lg oc --provider gemini --opt passthrough`;
               onMakeDefault={() => makeDefault(p.id, active?.id)}
               onTest={() => runTest(p.id)}
               onEdit={() => setEditor({ kind: "edit", id: p.id })}
+              onDuplicate={() => setEditor({ kind: "duplicate", sourceId: p.id })}
               onToggle={(enabled) => mutate(() => client.setProviderEnabled(p.id, enabled), t.saved(p.id))}
             />
           ))}

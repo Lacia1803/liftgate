@@ -24,7 +24,10 @@ import type {
   ProviderTemplate,
 } from "@/types/telemetry";
 
-export type EditorTarget = { kind: "new" } | { kind: "edit"; id: string };
+export type EditorTarget =
+  | { kind: "new"; initialDriver?: ProviderDriverKind }
+  | { kind: "duplicate"; sourceId: string }
+  | { kind: "edit"; id: string };
 
 /** Delete (custom provider) or reset (built-in) offered in the editor footer. */
 export interface RemovalAction {
@@ -43,6 +46,7 @@ interface Draft {
   displayName: string;
   endpoint: string;
   command: string;
+  dataDir: string;
   authKind: AuthKind;
   envVar: string;
   apiKey: string;
@@ -106,6 +110,7 @@ function toDraft(profile: ProviderProfile, isNew: boolean): Draft {
     displayName: isNew ? "" : profile.display_name,
     endpoint: profile.endpoint ?? "",
     command: profile.command ?? "",
+    dataDir: isNew ? "" : (profile.data_dir ?? ""),
     authKind: auth.kind,
     envVar: auth.kind === "env" ? auth.var : "",
     apiKey: "",
@@ -132,6 +137,7 @@ function fromDraft(base: ProviderProfile, d: Draft): ProviderProfile {
     enabled: d.enabled,
     endpoint: isHttp ? d.endpoint.trim() || null : null,
     command: !isHttp ? d.command.trim() || null : null,
+    data_dir: !isHttp ? d.dataDir.trim() || null : null,
     auth:
       d.authKind === "env"
         ? { kind: "env", var: d.envVar.trim() }
@@ -201,7 +207,10 @@ export function ProviderEditor({
   const [error, setError] = useState<string | null>(null);
   const [probe, setProbe] = useState<ProviderProbeReport | ProviderProbeFailure | null>(null);
   const [tab, setTab] = useState<EditorTab>("connection");
-  const isNew = target?.kind === "new";
+  const [resolvedDataDir, setResolvedDataDir] = useState<string | null>(null);
+  const [idTouched, setIdTouched] = useState(false);
+  const [nameTouched, setNameTouched] = useState(false);
+  const isNew = target?.kind === "new" || target?.kind === "duplicate";
 
   useEffect(() => {
     if (!target) return;
@@ -209,6 +218,9 @@ export function ProviderEditor({
     setError(null);
     setProbe(null);
     setDraft(null);
+    setResolvedDataDir(null);
+    setIdTouched(false);
+    setNameTouched(false);
     setTab("connection");
     const load = async (): Promise<void> => {
       try {
@@ -217,19 +229,47 @@ export function ProviderEditor({
           if (cancelled) return;
           setBase(detail.profile);
           setDraft(toDraft(detail.profile, false));
+          setResolvedDataDir(detail.resolved_data_dir ?? null);
           setHasStoredKey(detail.has_stored_key);
           const defaults = defaultsOf(detail.default_catalog);
           setCatalog(detail.catalog);
           setLimitDefaults(defaults);
           setLimitDrafts(limitDraftsFrom(detail.catalog, defaults));
+        } else if (target.kind === "duplicate") {
+          const [detail, { templates: list }] = await Promise.all([
+            client.providerDetail(target.sourceId),
+            client.providerTemplates(),
+          ]);
+          if (cancelled) return;
+          setTemplates(list);
+          const tpl = list.find((x) => x.driver === detail.profile.driver);
+          setBase(detail.profile);
+          setDraft({
+            ...toDraft(detail.profile, true),
+            id: tpl?.suggested_id ?? "",
+            displayName: tpl?.suggested_display_name ?? "",
+            dataDir: "",
+            apiKey: "",
+            clearKey: false,
+          });
+          setHasStoredKey(false);
+          setCatalog([]);
+          setLimitDefaults(new Map());
+          setLimitDrafts({});
         } else {
           const { templates: list } = await client.providerTemplates();
           if (cancelled) return;
           setTemplates(list);
-          const first = list.find((x) => x.driver === "openai_responses") ?? list[0];
+          const first =
+            list.find((x) => x.driver === (target.initialDriver ?? "openai_responses")) ?? list[0];
           if (first) {
             setBase(first.profile);
-            setDraft({ ...toDraft(first.profile, true), authKind: "stored" });
+            setDraft({
+              ...toDraft(first.profile, true),
+              id: first.suggested_id ?? first.profile.id,
+              displayName: first.suggested_display_name ?? first.profile.display_name,
+              authKind: HTTP_DRIVERS.has(first.driver) ? "stored" : "none",
+            });
           }
           setHasStoredKey(false);
           setCatalog([]);
@@ -254,8 +294,8 @@ export function ProviderEditor({
     setBase(tpl.profile);
     setDraft({
       ...toDraft(tpl.profile, true),
-      id: draft.id,
-      displayName: draft.displayName,
+      id: idTouched ? draft.id : (tpl.suggested_id ?? tpl.profile.id),
+      displayName: nameTouched ? draft.displayName : (tpl.suggested_display_name ?? tpl.profile.display_name),
       authKind: HTTP_DRIVERS.has(tpl.driver) ? "stored" : "none",
     });
   };
@@ -310,13 +350,20 @@ export function ProviderEditor({
   };
 
   const isHttp = draft ? HTTP_DRIVERS.has(draft.driver) : true;
+  const activeTemplate = draft ? templates.find((x) => x.driver === draft.driver) : undefined;
   const modelListId = "lg-provider-models";
+  const modalTitle =
+    target?.kind === "duplicate"
+      ? t.titleDuplicate(target.sourceId)
+      : isNew
+        ? t.titleNew
+        : t.titleEdit(target?.kind === "edit" ? target.id : "");
 
   return (
     <Modal
       open={target !== null}
       onOpenChange={(open) => !open && onClose()}
-      title={isNew ? t.titleNew : t.titleEdit(target?.kind === "edit" ? target.id : "")}
+      title={modalTitle}
       description={t.description}
       className="max-w-[760px]"
     >
@@ -348,7 +395,7 @@ export function ProviderEditor({
           />
           {tab === "connection" && (
           <>
-          {isNew && (
+          {target?.kind === "new" && (
             <Field label={t.kind} htmlFor="pe-kind">
               <Select
                 ariaLabel={t.kind}
@@ -371,7 +418,10 @@ export function ProviderEditor({
                 disabled={!isNew}
                 placeholder="my-llm"
                 autoComplete="off"
-                onChange={(ev) => patch({ id: ev.target.value.toLowerCase() })}
+                onChange={(ev) => {
+                  setIdTouched(true);
+                  patch({ id: ev.target.value.toLowerCase() });
+                }}
               />
             </Field>
             <Field label={t.name} htmlFor="pe-name">
@@ -380,7 +430,10 @@ export function ProviderEditor({
                 className="lg-input w-full"
                 value={draft.displayName}
                 placeholder={base?.display_name}
-                onChange={(ev) => patch({ displayName: ev.target.value })}
+                onChange={(ev) => {
+                  setNameTouched(true);
+                  patch({ displayName: ev.target.value });
+                }}
               />
             </Field>
           </div>
@@ -397,16 +450,47 @@ export function ProviderEditor({
               />
             </Field>
           ) : (
-            <Field label={t.command} htmlFor="pe-command" hint={t.commandHint}>
-              <input
-                id="pe-command"
-                className="lg-input lg-num w-full"
-                value={draft.command}
-                placeholder={draft.driver === "grok_acp" ? "grok" : draft.driver === "agy_acp" ? "agy" : "codex"}
-                autoComplete="off"
-                onChange={(ev) => patch({ command: ev.target.value })}
-              />
-            </Field>
+            <>
+              <Field label={t.command} htmlFor="pe-command" hint={t.commandHint}>
+                <input
+                  id="pe-command"
+                  className="lg-input lg-num w-full"
+                  value={draft.command}
+                  placeholder={draft.driver === "grok_acp" ? "grok" : draft.driver === "agy_acp" ? "agy" : "codex"}
+                  autoComplete="off"
+                  onChange={(ev) => patch({ command: ev.target.value })}
+                />
+              </Field>
+              <Field label={t.dataDir} htmlFor="pe-data-dir" hint={t.dataDirHint}>
+                <input
+                  id="pe-data-dir"
+                  className="lg-input lg-num w-full"
+                  value={draft.dataDir}
+                  placeholder={
+                    resolvedDataDir ??
+                    (draft.id.trim() && draft.id.trim() !== activeTemplate?.suggested_id
+                      ? `~/.liftgate/providers/${draft.id.trim()}`
+                      : (activeTemplate?.default_data_dir ?? "~/.liftgate/providers/<id>"))
+                  }
+                  autoComplete="off"
+                  onChange={(ev) => patch({ dataDir: ev.target.value })}
+                />
+              </Field>
+              {(draft.driver === "agy_acp" || draft.driver === "codex_app_server") &&
+                (draft.dataDir.trim() !== "" ||
+                  resolvedDataDir !== null ||
+                  (isNew && (activeTemplate?.uses_isolated_state_dir ?? false))) && (
+                  <Note>
+                    <span className="[overflow-wrap:anywhere]">
+                      {t.isolatedSignInHint(
+                        <code>
+                          {`lg provider login ${draft.id.trim() || "<id>"}${draft.driver === "codex_app_server" ? " --cli" : ""}`}
+                        </code>,
+                      )}
+                    </span>
+                  </Note>
+                )}
+            </>
           )}
 
           <div className="flex flex-col gap-2">

@@ -104,6 +104,10 @@ export interface ProviderTelemetrySummary {
   spill_enabled: boolean;
   /** Opaque; changes whenever a setting deciding the provider's account changes (0.3.3+). */
   launch_revision?: string | null;
+  data_dir?: string | null;
+  isolated_state?: boolean;
+  is_builtin?: boolean;
+  builtin?: boolean;
 }
 
 /** Credential source of a provider profile (the key itself is never sent to the dashboard). */
@@ -130,6 +134,7 @@ export interface ProviderProfile {
   endpoint?: string | null;
   command?: string | null;
   command_args?: string[];
+  data_dir?: string | null;
   auth: ProviderAuth;
   proxy?: string | null;
   force_direct_proxy: boolean;
@@ -147,6 +152,8 @@ export interface ProviderDetail {
   builtin: boolean;
   has_stored_key: boolean;
   status: ProviderReadiness | null;
+  resolved_data_dir?: string | null;
+  isolated_state?: boolean;
   catalog: ProviderModelEntry[];
   /** `catalog` without `custom_models` overrides; absent on older gateways. */
   default_catalog?: ProviderModelEntry[];
@@ -157,6 +164,10 @@ export interface ProviderTemplate {
   driver: ProviderDriverKind;
   display_name: string;
   family: ProviderFamily;
+  suggested_id?: string;
+  suggested_display_name?: string;
+  default_data_dir?: string | null;
+  uses_isolated_state_dir?: boolean;
   profile: ProviderProfile;
 }
 

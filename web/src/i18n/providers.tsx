@@ -52,6 +52,7 @@ const zh = {
   endpoint: "端点",
   localCli: "本地 CLI（stdio）",
   credentials: "凭据",
+  profileDir: "配置目录",
   models: "默认 / 快速模型",
   setDefault: "设为默认",
   setDefaultBlocked: {
@@ -66,6 +67,7 @@ const zh = {
   copyLaunch: "复制启动命令",
   copyBaseUrl: "复制 SDK 地址",
   needsKey: (code: React.ReactNode): React.ReactNode => <>在终端运行 {code} 保存密钥（输入隐藏）。</>,
+  isolatedLoginHint: (code: React.ReactNode): React.ReactNode => <>独立实例登录：{code}</>,
   enableHint: (code: React.ReactNode): React.ReactNode => <>在终端运行 {code} 重新启用。</>,
   defaultNotReady: (id: string, code: React.ReactNode): React.ReactNode => (
     <>
@@ -77,6 +79,7 @@ const zh = {
   optApplied: (mode: string) => `优化模式已切换为「${mode}」。`,
   failed: (err: string) => `操作失败：${err}`,
   addProvider: "添加 Provider",
+  addInstance: "添加实例",
   edit: "编辑",
   remove: "删除",
   resetBuiltin: "恢复默认",
@@ -100,6 +103,7 @@ const zh = {
   },
   editor: {
     titleNew: "添加 Provider",
+    titleDuplicate: (id: string) => `基于 ${id} 添加实例`,
     titleEdit: (id: string) => `编辑 ${id}`,
     description: "保存后立即热加载；密钥只写入本机仅属主可读的保险库，永不回显。",
     kind: "协议",
@@ -118,6 +122,9 @@ const zh = {
     endpointHint: "例如 https://api.openai.com/v1、https://your-gateway/api 或 http://127.0.0.1:8000/v1",
     command: "可执行文件",
     commandHint: "留空则使用 PATH 中的默认 CLI 及其登录状态",
+    dataDir: "独立配置目录",
+    dataDirHint: "留空时，新增自定义实例将默认隔离在 ~/.liftgate/providers/<id>，内置默认实例则使用全局 CLI 配置。",
+    isolatedSignInHint: (code: React.ReactNode): React.ReactNode => <>保存后可在终端运行 {code} 登录此独立实例。</>,
     auth: "凭据",
     authNone: "无需密钥 / CLI 登录",
     authEnv: "环境变量",
@@ -236,6 +243,7 @@ const en: ProvidersMessages = {
   endpoint: "Endpoint",
   localCli: "Local CLI (stdio)",
   credentials: "Credentials",
+  profileDir: "Profile dir",
   models: "Default / fast model",
   setDefault: "Make default",
   setDefaultBlocked: {
@@ -249,6 +257,7 @@ const en: ProvidersMessages = {
   copyLaunch: "Copy launch command",
   copyBaseUrl: "Copy SDK base URL",
   needsKey: (code) => <>Run {code} in a terminal to store a key (input is hidden).</>,
+  isolatedLoginHint: (code) => <>Isolated sign-in: {code}</>,
   enableHint: (code) => <>Run {code} in a terminal to enable it again.</>,
   defaultNotReady: (id, code) => (
     <>
@@ -261,6 +270,7 @@ const en: ProvidersMessages = {
   optApplied: (mode) => `Optimization switched to "${mode}".`,
   failed: (err) => `That did not work: ${err}`,
   addProvider: "Add provider",
+  addInstance: "Add instance",
   edit: "Edit",
   remove: "Delete",
   resetBuiltin: "Reset",
@@ -284,6 +294,7 @@ const en: ProvidersMessages = {
   },
   editor: {
     titleNew: "Add provider",
+    titleDuplicate: (id) => `Add instance from ${id}`,
     titleEdit: (id) => `Edit ${id}`,
     description: "Saved changes hot-reload immediately; keys go to the owner-only vault and are never shown again.",
     kind: "Protocol",
@@ -302,6 +313,9 @@ const en: ProvidersMessages = {
     endpointHint: "e.g. https://api.openai.com/v1, https://your-gateway/api or http://127.0.0.1:8000/v1",
     command: "Executable",
     commandHint: "Leave empty to use the CLI on PATH and its own login",
+    dataDir: "Profile directory",
+    dataDirHint: "Leave blank to use ~/.liftgate/providers/<id> for custom instances, or the global CLI profile for built-in defaults.",
+    isolatedSignInHint: (code) => <>After saving, sign in to this isolated instance in a terminal with {code}.</>,
     auth: "Credentials",
     authNone: "No key / CLI login",
     authEnv: "Environment variable",
