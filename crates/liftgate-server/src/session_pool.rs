@@ -104,6 +104,7 @@ pub struct PendingMcpCallInfo {
 
 /// Resumed HTTP step input handed from `execute_normalized_turn` into the parked MCP session driver.
 pub(crate) struct McpResumedStepInput {
+    pub protocol: liftgate_types::telemetry::TaskProtocol,
     pub raw_lease: RawSessionLease,
     pub task_guard: crate::telemetry::ActiveTaskGuard,
     pub req: liftgate_types::canonical::NormalizedTurnRequest,
@@ -117,7 +118,9 @@ pub(crate) struct McpResumedStepInput {
     pub events_tx: tokio::sync::mpsc::Sender<crate::turn_runner::TurnEvent>,
     pub step_cancel: tokio_util::sync::CancellationToken,
     pub spill_store: Option<crate::spill_store::SpillStore>,
+    pub optimization: liftgate_types::provider::OptimizationPolicy,
     pub retire_after_turn: bool,
+    pub deadline: tokio::time::Instant,
     pub timeout_secs: u64,
 }
 

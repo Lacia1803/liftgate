@@ -245,6 +245,8 @@ pub use liftgate_acp_banners::{
 #[cfg(test)]
 mod tests;
 
+mod cold_session;
+use cold_session::ColdSessionPlan;
 mod checkout;
 pub use checkout::*;
 

@@ -31,7 +31,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.3.11"
+version = "0.3.12"
 edition = "2024"
 rust-version = "1.100.0"
 license = "MIT OR Apache-2.0"
@@ -93,7 +93,18 @@ uuid = { version = "1.29.2", default-features = false, features = ["v4", "fast-r
 windows-sys = { version = "0.61.2", default-features = false }
 zip = { version = "9.6.0", default-features = false, features = ["deflate-flate2"] }
 
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+[profile.test]
+debug = "line-tables-only"
+
+[profile.test.package."*"]
+debug = false
+
 [profile.release]
 lto = "thin"
-codegen-units = 1
 strip = "symbols"

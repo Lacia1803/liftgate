@@ -452,7 +452,20 @@ impl NormalizedTurnRequest {
         range_start: usize,
         harness_override: Option<crate::harness_prompt::DetectedHarness>,
     ) -> std::borrow::Cow<'_, [CanonicalMessage]> {
-        let Some(slice) = self.messages.get(range_start..) else {
+        self.render_message_slice_for_outbound(&self.messages, range_start, harness_override)
+    }
+
+    /// Like [`Self::render_messages_for_outbound`], operating on an externally owned `messages`
+    /// slice (e.g. after `self.messages` was moved into turn state) without copying when no
+    /// developer-slot distillation or skill-reminder compaction applies.
+    #[must_use]
+    pub fn render_message_slice_for_outbound<'a>(
+        &'a self,
+        messages: &'a [CanonicalMessage],
+        range_start: usize,
+        harness_override: Option<crate::harness_prompt::DetectedHarness>,
+    ) -> std::borrow::Cow<'a, [CanonicalMessage]> {
+        let Some(slice) = messages.get(range_start..) else {
             return std::borrow::Cow::Borrowed(&[]);
         };
         let Some(harness) = self.distillation_harness_with(harness_override) else {

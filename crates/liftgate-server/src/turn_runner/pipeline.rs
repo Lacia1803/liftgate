@@ -7,12 +7,12 @@ use super::*;
 pub(super) async fn run_turn_pipeline<B: AcpBackend>(
     backend: Arc<B>,
     initial_lease: SessionLeaseGuard<B>,
-    session_reused: bool,
+    mut session_reused: bool,
     vision_offload_enabled: bool,
     task_guard: ActiveTaskGuard,
     prompt_blocks: Vec<AcpPromptBlock>,
     mut full_messages: Vec<CanonicalMessage>,
-    route_meta: TurnRoutingMetadata,
+    mut route_meta: TurnRoutingMetadata,
     req: NormalizedTurnRequest,
     web_cfg: WebToolBridgeConfig,
     active_model: ModelId,
@@ -23,12 +23,13 @@ pub(super) async fn run_turn_pipeline<B: AcpBackend>(
     timeout_secs: u64,
     channel_cap: usize,
     mut spill_store: Option<SpillStore>,
+    optimization: OptimizationPolicy,
     events_tx: mpsc::Sender<TurnEvent>,
     cancel: CancellationToken,
 ) {
-    let session_id = initial_lease.session_id().clone();
-    let active_tool_nonce = initial_lease.tool_nonce().to_owned();
-    let initial_context_used = initial_lease.last_context_used();
+    let mut session_id = initial_lease.session_id().clone();
+    let mut active_tool_nonce = initial_lease.tool_nonce().to_owned();
+    let mut initial_context_used = initial_lease.last_context_used();
     let mut lease = Some(initial_lease);
     let has_xml_tools = !req.client_tools.is_empty();
     let mut cumulative_usage = AcpUsage::default();
@@ -86,28 +87,28 @@ pub(super) async fn run_turn_pipeline<B: AcpBackend>(
         }
     }
 
-    let outbound_prompt_bytes: usize = current_prompt_blocks
-        .iter()
-        .map(|b| match b {
-            AcpPromptBlock::Text { text } => text.len(),
-            AcpPromptBlock::Image { .. } => 8_192,
-        })
-        .sum();
-    let initial_acp_blocks: Arc<[AcpPromptBlock]> = Arc::from(current_prompt_blocks);
+    let mut outbound_prompt_bytes = estimate_acp_blocks_bytes(&current_prompt_blocks);
+    let mut initial_acp_blocks: Arc<[AcpPromptBlock]> = Arc::from(current_prompt_blocks);
 
     let mut state = TurnStreamState::new(initial_context_used);
     let mut deferred_soft_cancel_drain: Option<BoxedPromptFuture> = None;
-    let last_step_started_ms: u64;
-    let last_suppressed_banners: Vec<String>;
+    let mut last_step_started_ms: u64;
+    let mut last_suppressed_banners: Vec<String>;
     let last_turn_error: Option<String>;
 
-    {
+    'attempt_loop: loop {
         last_step_started_ms = unix_timestamp_ms();
         state.halted_post_tool_runaway = false;
         state.post_tool_spill_buf.clear();
         state.active_streaming_tool = None;
         state.commentary_idle_deadline = None;
         state.truncated_tool_abort = None;
+
+        let first_activity_budget =
+            acp_first_activity_budget(session_reused, outbound_prompt_bytes);
+        let candidate_first_deadline = Instant::now() + first_activity_budget;
+        let mut first_activity_deadline =
+            (candidate_first_deadline < deadline).then_some(candidate_first_deadline);
 
         let (acp_tx, mut acp_rx) = mpsc::channel::<SessionUpdatePayload>(channel_cap);
         let mut parser = IncrementalToolParser::new(&active_tool_nonce, has_xml_tools);
@@ -129,8 +130,11 @@ pub(super) async fn run_turn_pipeline<B: AcpBackend>(
             .await
         });
 
+        let mut acp_closed = false;
         let mut prompt_outcome: Option<Result<PromptTurnResult, AcpError>> = None;
         let mut upstream_abort: Option<(UpstreamBannerSignal, String)> = None;
+        let mut first_activity_timed_out = false;
+        let mut queued_at_deadline = None;
 
         loop {
             tokio::select! {
@@ -232,8 +236,21 @@ pub(super) async fn run_turn_pipeline<B: AcpBackend>(
                         return;
                     }
                 }
-                maybe_upd = acp_rx.recv() => {
+                () = sleep_until_opt(first_activity_deadline), if first_activity_deadline.is_some() => {
+                    // Drain only the updates queued at expiry. A metadata flood cannot
+                    // extend the deadline, and an already-ready prompt result wins.
+                    first_activity_deadline = None;
+                    queued_at_deadline = Some(acp_rx.len());
+                }
+                maybe_upd = acp_rx.recv(), if !acp_closed && queued_at_deadline != Some(0) => {
                     if let Some(upd) = maybe_upd {
+                        if let Some(remaining) = &mut queued_at_deadline {
+                            *remaining -= 1;
+                        }
+                        if is_meaningful_acp_step_activity(&upd, &state) {
+                            queued_at_deadline = None;
+                            first_activity_deadline = None;
+                        }
                         if !forward_acp_update(
                             upd,
                             &req,
@@ -315,7 +332,10 @@ pub(super) async fn run_turn_pipeline<B: AcpBackend>(
                                         }));
                                     }
                                     Err(_) => {
-                                        deferred_soft_cancel_drain = Some(prompt_fut);
+                                        deferred_soft_cancel_drain = Some(std::mem::replace(
+                                            &mut prompt_fut,
+                                            Box::pin(std::future::pending()),
+                                        ));
                                         prompt_outcome = Some(Ok(PromptTurnResult {
                                             stop_reason: desired_stop,
                                             usage: AcpUsage::default(),
@@ -342,8 +362,9 @@ pub(super) async fn run_turn_pipeline<B: AcpBackend>(
                             }
                             break;
                         }
-                    } else if prompt_outcome.is_some() {
-                        break;
+                    } else {
+                        acp_closed = true;
+                        if prompt_outcome.is_some() { break; }
                     }
                 }
                 res = &mut prompt_fut, if prompt_outcome.is_none() => {
@@ -352,11 +373,19 @@ pub(super) async fn run_turn_pipeline<B: AcpBackend>(
                         Err(_) => Err(AcpError::TurnTimeout { seconds: timeout_secs }),
                     };
                     prompt_outcome = Some(mapped);
+                    first_activity_deadline = None;
+                    queued_at_deadline = None;
+                    if acp_closed { break; }
+                }
+                () = std::future::ready(()), if queued_at_deadline == Some(0) => {
+                    first_activity_timed_out = true;
+                    break;
                 }
             }
         }
 
-        if upstream_abort.is_none() && !state.halted_post_tool_runaway {
+        if !first_activity_timed_out && upstream_abort.is_none() && !state.halted_post_tool_runaway
+        {
             while let Ok(upd) = acp_rx.try_recv() {
                 if !forward_acp_update(
                     upd,
@@ -442,6 +471,103 @@ pub(super) async fn run_turn_pipeline<B: AcpBackend>(
             }
         }
         last_suppressed_banners = banner_filter.take_suppressed_banners();
+
+        if first_activity_timed_out {
+            let stalled_secs = first_activity_budget.as_secs().max(1);
+            if session_reused
+                && req.auxiliary_task.is_none()
+                && !retire_after_turn
+                && !full_messages.is_empty()
+                && let Ok(plan) = ColdSessionPlan::prepare(
+                    &req,
+                    &full_messages,
+                    &active_model,
+                    web_cfg,
+                    &optimization,
+                    route_meta.distill_harness,
+                    None,
+                    &mut spill_store,
+                )
+                && let Some(old_lease) = lease.take()
+            {
+                tracing::warn!(%session_id, %active_model, stalled_secs, "replaying stalled ACP turn on a fresh session");
+                let pool = Arc::clone(old_lease.pool());
+                let replay_provider_id = old_lease.provider_id().to_owned();
+                let replay_agy_backends = old_lease.agy_backends_clone();
+                drop(prompt_fut);
+                old_lease.finish_ephemeral();
+                let result = tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => return,
+                    result = plan.open(
+                        replay_provider_id,
+                        &backend,
+                        replay_agy_backends,
+                        &pool,
+                        &acp_mode,
+                        task_guard.hub(),
+                        deadline,
+                        timeout_secs,
+                        false,
+                    ) => result,
+                };
+                match result {
+                    Ok((fresh, blocks, route)) => {
+                        session_id = fresh.session_id().clone();
+                        active_tool_nonce = fresh.tool_nonce().to_owned();
+                        lease = Some(fresh);
+                        task_guard.bind_session(session_id.as_str(), false, active_model.as_str());
+                        initial_context_used = 0;
+                        session_reused = false;
+                        route_meta = route;
+                        outbound_prompt_bytes = estimate_acp_blocks_bytes(&blocks);
+                        initial_acp_blocks = blocks.into();
+                        state = TurnStreamState::new(0);
+                        continue 'attempt_loop;
+                    }
+                    Err(err) => {
+                        let err = upgrade_acp_error(err, &active_model);
+                        task_guard.fail_with_context(
+                            format_error_chain(&err),
+                            Some(turn_diagnostics(
+                                &route_meta,
+                                &req,
+                                web_cfg,
+                                &initial_acp_blocks,
+                                &full_messages,
+                            )),
+                        );
+                        let _ = events_tx.send(TurnEvent::Failed(Arc::new(err))).await;
+                        return;
+                    }
+                }
+            }
+
+            tracing::warn!(
+                session_id = %session_id,
+                model = %active_model,
+                stalled_secs,
+                "ACP session produced zero activity before first-token deadline; aborting stalled turn"
+            );
+            if let Some(old_lease) = lease.take() {
+                old_lease.finish_ephemeral();
+            }
+            let err = AcpError::TurnTimeout {
+                seconds: stalled_secs,
+            };
+            task_guard.fail_with_context(
+                format_error_chain(&err),
+                Some(turn_diagnostics(
+                    &route_meta,
+                    &req,
+                    web_cfg,
+                    &initial_acp_blocks,
+                    &full_messages,
+                )),
+            );
+            let _ = events_tx.send(TurnEvent::Failed(Arc::new(err))).await;
+            return;
+        }
 
         if let Some((sig, detail)) = upstream_abort {
             if let Some(old_lease) = lease.take() {
@@ -560,6 +686,7 @@ pub(super) async fn run_turn_pipeline<B: AcpBackend>(
             }
             None => return,
         }
+        break 'attempt_loop;
     }
 
     if !state.emitted_client_tool && !state.text_accumulator.is_empty() {

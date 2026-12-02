@@ -17,6 +17,8 @@ permissions:
 
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+  CARGO_FORK_AUTO_UPDATE: "0"
+  CARGO_TERM_COLOR: always
 
 jobs:
   changes:
@@ -29,7 +31,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          fetch-depth: 0
+          fetch-depth: 1
 
       - id: filter
         shell: bash
@@ -41,6 +43,10 @@ jobs:
             base="${{ github.event.pull_request.base.sha }}"
           else
             base="${{ github.event.before }}"
+          fi
+
+          if [ -n "$base" ] && [ "$base" != "0000000000000000000000000000000000000000" ]; then
+            git fetch --no-tags --depth=1 origin "$base" 2>/dev/null || true
           fi
 
           if [ -z "$base" ] \
@@ -63,7 +69,7 @@ jobs:
           while IFS= read -r file; do
             [ -z "$file" ] && continue
             case "$file" in
-              crates/*|Cargo.toml|Cargo.lock|rust-toolchain.toml|Cross.toml|rustfmt.toml|clippy.toml|*/Cargo.toml)
+              crates/*|Cargo.toml|Cargo.lock|rust-toolchain.toml|Cross.toml|rustfmt.toml|clippy.toml|*/Cargo.toml|scripts/ci/*)
                 rust=true
                 release_scripts=true
                 ;;
@@ -94,6 +100,7 @@ jobs:
     runs-on: ubuntu-latest
     env:
       CARGO_INCREMENTAL: 0
+      CARGO_BUILD_GC_FREQUENCY: always
     steps:
       - uses: actions/checkout@v7
         with:
@@ -104,16 +111,45 @@ jobs:
         with:
           components: clippy, rustfmt
 
-      - name: Cache Rust dependencies
+      - name: Install huacnlee/cargo & configure fast linker
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash scripts/ci/install-cargo-fork.sh
+          if ! command -v ld.lld >/dev/null 2>&1; then
+            for cand in /usr/bin/ld.lld-*; do
+              if [ -x "$cand" ]; then
+                sudo ln -sf "$cand" /usr/local/bin/ld.lld
+                break
+              fi
+            done
+          fi
+          if command -v ld.lld >/dev/null 2>&1; then
+            echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-fuse-ld=lld" >> "$GITHUB_ENV"
+          fi
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@nextest
+
+      - name: Cache shared Rust dependencies
         uses: actions/cache@v6
         with:
           path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target/
-          key: ${{ runner.os }}-cargo-1.100.0-${{ hashFiles('rust-toolchain.toml', '**/Cargo.lock') }}
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            ~/.cargo/targets/shared-deps
+          key: ${{ runner.os }}-${{ runner.arch }}-hc-deps-1.100.0-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', '**/Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-cargo-1.100.0-
+            ${{ runner.os }}-${{ runner.arch }}-hc-deps-1.100.0-
+
+      - name: Cache content-addressed workspace units
+        uses: actions/cache@v6
+        with:
+          path: ~/.cargo/targets/liftgate-*
+          key: ${{ runner.os }}-${{ runner.arch }}-hc-ws-1.100.0-${{ github.sha }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-hc-ws-1.100.0-
 
       - name: Check Rust formatting
         run: cargo fmt --all -- --check
@@ -122,12 +158,16 @@ jobs:
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 
       - name: Run tests
-        run: cargo test --workspace --all-features --locked
+        run: cargo nextest run --workspace --all-features --locked
 
       - name: Build docs
         env:
           RUSTDOCFLAGS: -D warnings
         run: cargo doc --workspace --no-deps --locked
+
+      - name: Trim transient build scratch dirs before cache save
+        shell: bash
+        run: rm -rf ~/.cargo/targets/*/tmp ~/.cargo/targets/*/debug/incremental 2>/dev/null || true
 
   # Process supervision (Win32 Job Objects vs macOS killpg) and system proxy
   # detection compile under OS-specific cfg gates, so lint and test them on
@@ -142,6 +182,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     env:
       CARGO_INCREMENTAL: 0
+      CARGO_BUILD_GC_FREQUENCY: always
     steps:
       - uses: actions/checkout@v7
         with:
@@ -150,29 +191,49 @@ jobs:
       - name: Install Rust
         uses: dtolnay/rust-toolchain@1.100.0
         with:
-          components: clippy, rustfmt
+          components: clippy
 
-      - name: Cache Windows Rust dependencies
-        if: runner.os == 'Windows'
-        uses: Swatinem/rust-cache@v2
+      - name: Install huacnlee/cargo & configure fast linker
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash scripts/ci/install-cargo-fork.sh
+          if [ "${RUNNER_OS}" = "Windows" ]; then
+            echo "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=rust-lld" >> "$GITHUB_ENV"
+          fi
 
-      - name: Cache Rust dependencies
-        if: runner.os != 'Windows'
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@nextest
+
+      - name: Cache shared Rust dependencies
         uses: actions/cache@v6
         with:
           path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target/
-          key: ${{ runner.os }}-cargo-platform-1.100.0-${{ hashFiles('rust-toolchain.toml', '**/Cargo.lock') }}
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            ~/.cargo/targets/shared-deps
+          key: ${{ runner.os }}-${{ runner.arch }}-hc-deps-1.100.0-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', '**/Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-cargo-platform-1.100.0-
+            ${{ runner.os }}-${{ runner.arch }}-hc-deps-1.100.0-
+
+      - name: Cache content-addressed workspace units
+        uses: actions/cache@v6
+        with:
+          path: ~/.cargo/targets/liftgate-*
+          key: ${{ runner.os }}-${{ runner.arch }}-hc-ws-1.100.0-${{ github.sha }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-hc-ws-1.100.0-
 
       - name: Run Clippy
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 
       - name: Run tests
-        run: cargo test --workspace --all-features --locked
+        run: cargo nextest run --workspace --all-features --locked
+
+      - name: Trim transient build scratch dirs before cache save
+        shell: bash
+        run: rm -rf ~/.cargo/targets/*/tmp ~/.cargo/targets/*/debug/incremental 2>/dev/null || true
 
   web-syntax-check:
     needs: changes
@@ -209,22 +270,19 @@ jobs:
         with:
           fetch-depth: 1
 
-      - name: Install PyYAML
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends python3-yaml
-
       - name: Validate workflow YAML and shell syntax
         run: |
           set -euo pipefail
-          python3 - <<'PY'
-          import pathlib, yaml
-          for wf in sorted(pathlib.Path('.github/workflows').glob('*.yml')):
-              data = yaml.safe_load(wf.read_text(encoding='utf-8'))
-              assert isinstance(data, dict) and 'jobs' in data, f'Invalid workflow: {wf}'
-              print(f'Validated {wf}')
-          PY
+          ruby -ryaml -e '
+            Dir.glob(".github/workflows/*.yml").sort.each do |wf|
+              data = YAML.safe_load(File.read(wf), aliases: true)
+              raise "Invalid workflow: #{wf}" unless data.is_a?(Hash) && data.key?("jobs")
+              puts "Validated #{wf}"
+            end
+          '
           sh -n scripts/install.sh
+          sh -n scripts/ci/install-cargo-fork.sh
+          bash -n scripts/ci/setup-release-toolchain.sh
 
       - name: Run release installer unit tests
         run: python3 -m unittest discover -s scripts/release -p 'test_*.py' -v

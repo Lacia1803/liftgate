@@ -95,6 +95,89 @@ pub(super) fn accumulate_usage(acc: &mut AcpUsage, step: AcpUsage) {
     acc.total_tokens = acc.total_tokens.saturating_add(step.total_tokens);
 }
 
+pub(super) const WARM_ACP_FIRST_ACTIVITY_BASE_SECS: u64 = 60;
+pub(super) const WARM_ACP_FIRST_ACTIVITY_MAX_SECS: u64 = 90;
+pub(super) const COLD_ACP_FIRST_ACTIVITY_BASE_SECS: u64 = 90;
+pub(super) const COLD_ACP_FIRST_ACTIVITY_MAX_SECS: u64 = 150;
+const FIRST_ACTIVITY_BYTES_PER_EXTRA_SEC: usize = 16 * 1024;
+
+const _: () = assert!(
+    WARM_ACP_FIRST_ACTIVITY_MAX_SECS >= WARM_ACP_FIRST_ACTIVITY_BASE_SECS,
+    "warm first-activity ceiling must be at least the warm base timeout"
+);
+const _: () = assert!(
+    COLD_ACP_FIRST_ACTIVITY_BASE_SECS >= WARM_ACP_FIRST_ACTIVITY_BASE_SECS
+        && COLD_ACP_FIRST_ACTIVITY_MAX_SECS >= COLD_ACP_FIRST_ACTIVITY_BASE_SECS,
+    "cold full-replay first-activity budget must be at least the warm budget"
+);
+
+pub(super) fn estimate_acp_blocks_bytes(blocks: &[AcpPromptBlock]) -> usize {
+    blocks
+        .iter()
+        .map(|b| match b {
+            AcpPromptBlock::Text { text } => text.len(),
+            AcpPromptBlock::Image { .. } => 8_192,
+        })
+        .sum()
+}
+
+/// Maximum silent wait before an ACP step emits any meaningful generation, tool, or error frame.
+///
+/// `agy acp 1.5.20+` blocks silently inside internal HTTP retries or wedged proxy streams without
+/// emitting per-attempt `session/update` banners, while downstream SSE `: keep-alive` frames keep
+/// Codex App's stream timer perpetually satisfied. Bounding pre-first-activity silence lets warm
+/// sessions retire a wedged worker and replay onto a fresh one (and cold sessions fail fast
+/// instead of stalling until the 30-minute whole-turn ceiling).
+pub(super) fn acp_first_activity_budget(
+    reused_existing_worker: bool,
+    outbound_prompt_bytes: usize,
+) -> Duration {
+    let extra_secs = u64::try_from(outbound_prompt_bytes / FIRST_ACTIVITY_BYTES_PER_EXTRA_SEC)
+        .unwrap_or(u64::MAX);
+    let secs = if reused_existing_worker {
+        WARM_ACP_FIRST_ACTIVITY_BASE_SECS
+            .saturating_add(extra_secs)
+            .min(WARM_ACP_FIRST_ACTIVITY_MAX_SECS)
+    } else {
+        COLD_ACP_FIRST_ACTIVITY_BASE_SECS
+            .saturating_add(extra_secs)
+            .min(COLD_ACP_FIRST_ACTIVITY_MAX_SECS)
+    };
+    Duration::from_secs(secs)
+}
+
+/// Returns `true` when `upd` represents real model generation, current-step tool invocation, or
+/// error progress.
+///
+/// Excludes pre-LLM metadata (`UsageUpdate`, `Unknown`) as well as trailing `ToolCallUpdate`
+/// completions emitted immediately after a resumed MCP `tools/call` HTTP reply returns to `agy acp`
+/// before the next `streamGenerateContent` request has started.
+pub(super) fn is_meaningful_acp_step_activity(
+    upd: &SessionUpdatePayload,
+    state: &TurnStreamState,
+) -> bool {
+    match upd {
+        SessionUpdatePayload::AgentThoughtChunk { content }
+        | SessionUpdatePayload::AgentMessageChunk { content } => !content.text.is_empty(),
+        SessionUpdatePayload::ToolCall { .. } | SessionUpdatePayload::Error { .. } => true,
+        SessionUpdatePayload::ToolCallUpdate {
+            tool_call_id,
+            name,
+            kind,
+            title,
+            ..
+        } => {
+            state.active_searches.contains_key(tool_call_id)
+                || state.seen_search_ids.contains(tool_call_id)
+                || state.active_fetches.contains_key(tool_call_id)
+                || state.seen_fetch_ids.contains(tool_call_id)
+                || is_acp_web_search(kind, name, title)
+                || is_acp_web_fetch(kind, name)
+        }
+        SessionUpdatePayload::UsageUpdate { .. } | SessionUpdatePayload::Unknown => false,
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "helper borrows existing buffers from `run_turn_pipeline` to avoid reallocations"

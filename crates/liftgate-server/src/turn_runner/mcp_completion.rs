@@ -8,6 +8,7 @@ pub(super) struct McpStep<B: AcpBackend> {
     pub(super) full_messages: Vec<CanonicalMessage>,
     pub(super) route_meta: TurnRoutingMetadata,
     pub(super) web_cfg: WebToolBridgeConfig,
+    pub(super) optimization: OptimizationPolicy,
     pub(super) retire_after_turn: bool,
     pub(super) response_id: String,
     pub(super) events_tx: mpsc::Sender<TurnEvent>,

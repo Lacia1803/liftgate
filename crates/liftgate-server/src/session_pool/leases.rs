@@ -511,6 +511,11 @@ impl<B: AcpBackend> SessionLeaseGuard<B> {
         self.idle_before_checkout_ms
     }
 
+    #[must_use]
+    pub(crate) const fn pool(&self) -> &Arc<SessionPool> {
+        &self.pool
+    }
+
     pub fn set_model_id(&mut self, model_id: ModelId) {
         self.pool.update_lease_model(&self.session_id, &model_id);
         self.model_id = model_id;

@@ -674,3 +674,551 @@ async fn dropping_session_pool_with_parked_mcp_session_breaks_cycle_and_revokes_
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 }
+
+#[tokio::test]
+async fn mcp_warm_session_silent_first_token_stall_replays_onto_fresh_session() {
+    let warm_stalled = Arc::new(tokio::sync::Notify::new());
+
+    let backend = Arc::new(MockAcpBackend::new(vec![
+        // 1) Turn 1 (`sess_1`): warms MCP session
+        MockScript::McpInteractive {
+            steps: vec![McpMockStep::FinalReply {
+                usage_used: 42_000,
+                thoughts: vec![],
+                chunks_template: vec!["索引路径由优化器统一评估。".to_owned()],
+                final_usage: AcpUsage {
+                    input_tokens: 42_000,
+                    output_tokens: 40,
+                    cached_read_tokens: 0,
+                    cached_write_tokens: 0,
+                    thought_tokens: 0,
+                    total_tokens: 42_040,
+                },
+            }],
+            cancelled_usage: AcpUsage::default(),
+        },
+        // 2) Turn 2 on warm `sess_1`: emits pre-LLM `UsageUpdate` + `Unknown` then stalls silently
+        MockScript::McpInteractive {
+            steps: vec![McpMockStep::StallUntilCancelled {
+                pre_updates: vec![
+                    SessionUpdatePayload::UsageUpdate {
+                        used: 42_300,
+                        size: 1_048_576,
+                    },
+                    SessionUpdatePayload::Unknown,
+                ],
+                entered_stall: Some(Arc::clone(&warm_stalled)),
+            }],
+            cancelled_usage: AcpUsage::default(),
+        },
+        // 3) Turn 2 cold replay onto `sess_2`: streams answer cleanly
+        MockScript::McpInteractive {
+            steps: vec![McpMockStep::FinalReply {
+                usage_used: 42_500,
+                thoughts: vec!["Comparing inverted index and projection costs.".to_owned()],
+                chunks_template: vec![
+                    "是的，走倒排和走 projection 会在同一阶段比较代价。".to_owned(),
+                ],
+                final_usage: AcpUsage {
+                    input_tokens: 42_500,
+                    output_tokens: 60,
+                    cached_read_tokens: 0,
+                    cached_write_tokens: 0,
+                    thought_tokens: 20,
+                    total_tokens: 42_580,
+                },
+            }],
+            cancelled_usage: AcpUsage::default(),
+        },
+        // 4) Turn 3 on warm `sess_2`: reuses `sess_2` warmly with delta only
+        MockScript::McpInteractive {
+            steps: vec![McpMockStep::FinalReply {
+                usage_used: 43_100,
+                thoughts: vec![],
+                chunks_template: vec!["后续过滤条件也会纳入代价模型。".to_owned()],
+                final_usage: AcpUsage {
+                    input_tokens: 600,
+                    output_tokens: 40,
+                    cached_read_tokens: 42_500,
+                    cached_write_tokens: 0,
+                    thought_tokens: 0,
+                    total_tokens: 43_140,
+                },
+            }],
+            cancelled_usage: AcpUsage::default(),
+        },
+    ]));
+
+    let state = test_state_with_mcp(Arc::clone(&backend), 1_800, None).await;
+    let app = build_router(state);
+    let tools = json!([
+        {
+            "type": "function",
+            "name": "exec_command",
+            "description": "Execute shell command",
+            "parameters": {
+                "type": "object",
+                "properties": { "cmd": { "type": "string" } },
+                "required": ["cmd"]
+            }
+        }
+    ]);
+
+    // Turn 1 (`sess_1`)
+    let r1 = post_turn(
+        &app,
+        "/v1/responses",
+        json!({
+            "model": "gemini-4-carbon-high",
+            "stream": false,
+            "tools": tools,
+            "input": [{
+                "type": "message",
+                "role": "user",
+                "content": "优化器怎么选索引？"
+            }],
+        }),
+    )
+    .await;
+    assert_eq!(r1.status(), StatusCode::OK);
+    let b1: Value =
+        serde_json::from_slice(&r1.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let resp1_id = b1["id"].as_str().unwrap().to_owned();
+
+    // Turn 2 (`previous_response_id: resp1_id`) on warm `sess_1` -> stalls before first token
+    let r2 = post_turn(
+        &app,
+        "/v1/responses",
+        json!({
+            "model": "gemini-4-carbon-high",
+            "stream": true,
+            "previous_response_id": resp1_id,
+            "tools": tools,
+            "input": [{
+                "type": "message",
+                "role": "user",
+                "content": "所以优化器是会把走倒排和走 projection 的方式放在一起比较是吧？"
+            }],
+        }),
+    )
+    .await;
+    assert_eq!(r2.status(), StatusCode::OK);
+
+    warm_stalled.notified().await;
+    tokio::task::yield_now().await;
+    tokio::time::pause();
+    // At 55s (< 60s warm budget), `sess_1` must still be alive so sub-minute retry jitter keeps cache.
+    tokio::time::advance(Duration::from_secs(55)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(
+        backend.aborted_count.load(Ordering::SeqCst),
+        0,
+        "55s pre-token wait must not prematurely abort warm session"
+    );
+    // Crossing 60s triggers retirement of `sess_1` and cold replay onto `sess_2`.
+    tokio::time::advance(Duration::from_secs(6)).await;
+    tokio::time::resume();
+
+    let r2_events =
+        mcp_protocol::parse_sse_events(&r2.into_body().collect().await.unwrap().to_bytes());
+    let r2_completed = r2_events
+        .iter()
+        .find(|(ev, _)| ev == "response.completed")
+        .map(|(_, val)| &val["response"])
+        .expect("Turn 2 must complete after replaying onto sess_2");
+    let resp2_id = r2_completed["id"].as_str().unwrap().to_owned();
+    let r2_text = serde_json::to_string(r2_completed).unwrap();
+    assert!(r2_text.contains("走倒排和走 projection 会在同一阶段比较代价"));
+    assert_eq!(backend.aborted_count.load(Ordering::SeqCst), 1);
+
+    // Turn 3 (`previous_response_id: resp2_id`) reuses `sess_2` warmly (delta-only).
+    let r3 = post_turn(
+        &app,
+        "/v1/responses",
+        json!({
+            "model": "gemini-4-carbon-high",
+            "stream": false,
+            "previous_response_id": resp2_id,
+            "tools": tools,
+            "input": [{
+                "type": "message",
+                "role": "user",
+                "content": "那过滤条件呢？"
+            }],
+        }),
+    )
+    .await;
+    assert_eq!(r3.status(), StatusCode::OK);
+
+    let registrations = backend.session_mcp_servers.lock().unwrap();
+    let [(_, old), (_, fresh)] = registrations.as_slice() else {
+        panic!("expected exactly two registered workers");
+    };
+    assert_ne!(old.first().unwrap().url, fresh.first().unwrap().url);
+    let prompts = backend.recorded_prompts.lock().unwrap();
+    assert_eq!(prompts.len(), 4);
+    assert_eq!(prompts[0].session_id, "sess_1");
+    assert_eq!(prompts[1].session_id, "sess_1");
+    assert_eq!(prompts[2].session_id, "sess_2");
+    assert!(prompts[2].text_joined.contains("### Current Caller Input"));
+    assert!(prompts[2].text_joined.contains("优化器怎么选索引"));
+    assert_eq!(prompts[3].session_id, "sess_2");
+    assert!(!prompts[3].text_joined.contains("### Current Caller Input"));
+}
+
+#[tokio::test]
+async fn mcp_resumed_continuation_silent_first_token_stall_replays_onto_fresh_session() {
+    let resumed_stalled = Arc::new(tokio::sync::Notify::new());
+
+    let backend = Arc::new(MockAcpBackend::new(vec![
+        // 1) `sess_1`: Step 0 calls `exec_command` (parking `sess_1`), then when tool output
+        //    resumes `sess_1` (sending trailing `ToolCallUpdate` + `UsageUpdate`), Step 1 stalls!
+        MockScript::McpInteractive {
+            steps: vec![
+                McpMockStep::CallTool {
+                    usage_used: 43_100,
+                    thoughts: vec![],
+                    pre_text_templates: vec![],
+                    mcp_name: "exec_command".to_owned(),
+                    arguments: json!({ "cmd": "rg cost_model src/" }),
+                    expect_reply_substrings: vec!["src/planner/cost_model.rs:88"],
+                },
+                McpMockStep::StallUntilCancelled {
+                    pre_updates: vec![SessionUpdatePayload::UsageUpdate {
+                        used: 43_400,
+                        size: 1_048_576,
+                    }],
+                    entered_stall: Some(Arc::clone(&resumed_stalled)),
+                },
+            ],
+            cancelled_usage: AcpUsage::default(),
+        },
+        // 2) Resumed continuation cold replay onto `sess_2`: receives full history including
+        //    `exec_command` call + `src/planner/cost_model.rs:88` output and finishes the turn!
+        MockScript::McpInteractive {
+            steps: vec![McpMockStep::FinalReply {
+                usage_used: 43_800,
+                thoughts: vec![],
+                chunks_template: vec![
+                    "已在 `src/planner/cost_model.rs:88` 确认两者的代价比较逻辑。".to_owned(),
+                ],
+                final_usage: AcpUsage {
+                    input_tokens: 43_800,
+                    output_tokens: 55,
+                    cached_read_tokens: 0,
+                    cached_write_tokens: 0,
+                    thought_tokens: 0,
+                    total_tokens: 43_855,
+                },
+            }],
+            cancelled_usage: AcpUsage::default(),
+        },
+    ]));
+
+    let state = test_state_with_mcp(Arc::clone(&backend), 1_800, None).await;
+    let app = build_router(state);
+    let tools = json!([
+        {
+            "type": "function",
+            "name": "exec_command",
+            "description": "Execute shell command",
+            "parameters": {
+                "type": "object",
+                "properties": { "cmd": { "type": "string" } },
+                "required": ["cmd"]
+            }
+        }
+    ]);
+
+    // Step 0 (`sess_1` calls `exec_command` and suspends)
+    let r1 = post_turn(
+        &app,
+        "/v1/responses",
+        json!({
+            "model": "gemini-4-carbon-high",
+            "stream": false,
+            "tools": tools,
+            "input": [{
+                "type": "message",
+                "role": "user",
+                "content": "帮我在代码里找一下代价比较实现。"
+            }],
+        }),
+    )
+    .await;
+    assert_eq!(r1.status(), StatusCode::OK);
+    let b1: Value =
+        serde_json::from_slice(&r1.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let resp1_id = b1["id"].as_str().unwrap().to_owned();
+    let call_id = b1["output"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["type"] == "function_call")
+        .and_then(|item| item["call_id"].as_str())
+        .expect("Step 0 must emit exec_command function_call")
+        .to_owned();
+
+    // Resumed continuation (`previous_response_id: resp1_id`) stalls on `sess_1` after receiving
+    // tool result -> watchdog retires `sess_1` at 60s and cold-replays full history onto `sess_2`!
+    let r2 = post_turn(
+        &app,
+        "/v1/responses",
+        json!({
+            "model": "gemini-4-carbon-high",
+            "stream": true,
+            "previous_response_id": resp1_id,
+            "tools": tools,
+            "input": [{
+                "type": "function_call_output",
+                "call_id": call_id,
+                "output": "src/planner/cost_model.rs:88: fn compare_access_paths()"
+            }],
+        }),
+    )
+    .await;
+    assert_eq!(r2.status(), StatusCode::OK);
+
+    resumed_stalled.notified().await;
+    tokio::task::yield_now().await;
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(61)).await;
+    tokio::time::resume();
+
+    let r2_events =
+        mcp_protocol::parse_sse_events(&r2.into_body().collect().await.unwrap().to_bytes());
+    let r2_completed = r2_events
+        .iter()
+        .find(|(ev, _)| ev == "response.completed")
+        .map(|(_, val)| &val["response"])
+        .expect("Resumed continuation must complete after replaying onto sess_2");
+    let r2_text = serde_json::to_string(r2_completed).unwrap();
+    assert!(r2_text.contains("src/planner/cost_model.rs:88"));
+    assert_eq!(backend.aborted_count.load(Ordering::SeqCst), 1);
+
+    let prompts = backend.recorded_prompts.lock().unwrap();
+    assert_eq!(prompts.len(), 2);
+    assert_eq!(prompts[0].session_id, "sess_1");
+    assert_eq!(prompts[1].session_id, "sess_2");
+    assert!(prompts[1].text_joined.contains("### Current Caller Input"));
+    assert!(prompts[1].text_joined.contains("rg cost_model src/"));
+    assert!(
+        prompts[1]
+            .text_joined
+            .contains("src/planner/cost_model.rs:88")
+    );
+}
+
+#[tokio::test]
+async fn mcp_multistep_cancel_clamps_cumulative_usage_without_false_compaction_retire() {
+    let backend = Arc::new(MockAcpBackend::new(vec![
+        // 1) `sess_1` runs Step 0 (`Bash` at 51,804 context tokens), then on Step 1 streams text
+        //    without a new `UsageUpdate` and gets soft-cancelled with cumulative `220,893` tokens.
+        MockScript::McpInteractive {
+            steps: vec![
+                McpMockStep::CallTool {
+                    usage_used: 51_804,
+                    thoughts: vec![],
+                    pre_text_templates: vec![],
+                    mcp_name: "Bash".to_owned(),
+                    arguments: json!({ "command": "ls -la" }),
+                    expect_reply_substrings: vec!["Cargo.toml"],
+                },
+                McpMockStep::StallUntilCancelled {
+                    pre_updates: vec![SessionUpdatePayload::AgentMessageChunk {
+                        content: AcpChunkContent {
+                            content_type: "text".to_owned(),
+                            text: "Inspecting workspace files...".to_owned(),
+                        },
+                    }],
+                    entered_stall: None,
+                },
+            ],
+            cancelled_usage: AcpUsage {
+                input_tokens: 10_000,
+                output_tokens: 893,
+                cached_read_tokens: 210_000,
+                cached_write_tokens: 0,
+                thought_tokens: 0,
+                total_tokens: 220_893,
+            },
+        },
+        // 2) Next warm turn on `sess_1` reports real single-window `UsageUpdate { used: 52_829 }`:
+        //    must NOT be misclassified as post-turn compaction (`52_829 + 16_384 >= clamped / 2`)!
+        MockScript::McpInteractive {
+            steps: vec![McpMockStep::FinalReply {
+                usage_used: 52_829,
+                thoughts: vec![],
+                chunks_template: vec!["Workspace check finished.".to_owned()],
+                final_usage: AcpUsage {
+                    input_tokens: 1_025,
+                    output_tokens: 30,
+                    cached_read_tokens: 51_804,
+                    cached_write_tokens: 0,
+                    thought_tokens: 0,
+                    total_tokens: 52_859,
+                },
+            }],
+            cancelled_usage: AcpUsage::default(),
+        },
+        // 3) Third warm turn proves `sess_1` stayed cached in `SessionPool` (not retired)!
+        MockScript::McpInteractive {
+            steps: vec![McpMockStep::FinalReply {
+                usage_used: 53_100,
+                thoughts: vec![],
+                chunks_template: vec!["Still on warm sess_1.".to_owned()],
+                final_usage: AcpUsage {
+                    input_tokens: 271,
+                    output_tokens: 20,
+                    cached_read_tokens: 52_829,
+                    cached_write_tokens: 0,
+                    thought_tokens: 0,
+                    total_tokens: 53_120,
+                },
+            }],
+            cancelled_usage: AcpUsage::default(),
+        },
+    ]));
+    backend.enable_soft_cancel();
+
+    let state = test_state_with_mcp(Arc::clone(&backend), 120, None).await;
+    let app = build_router(state.clone());
+    let tools = json!([
+        {
+            "name": "Bash",
+            "description": "Run shell command",
+            "input_schema": {
+                "type": "object",
+                "properties": { "command": { "type": "string" } },
+                "required": ["command"]
+            }
+        }
+    ]);
+
+    let mut messages = vec![json!({ "role": "user", "content": "List workspace files." })];
+
+    // Step 0 (`sess_1` suspends on `Bash`)
+    let r1 = post_turn(
+        &app,
+        "/v1/messages",
+        json!({
+            "model": "gemini-4-carbon-high",
+            "max_tokens": 1024,
+            "tools": tools,
+            "messages": messages,
+        }),
+    )
+    .await;
+    assert_eq!(r1.status(), StatusCode::OK);
+    let b1: Value =
+        serde_json::from_slice(&r1.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let tool_use = b1["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["type"] == "tool_use")
+        .expect("must emit Bash tool_use")
+        .clone();
+    let tool_id = tool_use["id"].as_str().unwrap().to_owned();
+
+    messages.push(json!({ "role": "assistant", "content": [tool_use] }));
+    messages.push(json!({
+        "role": "user",
+        "content": [{
+            "type": "tool_result",
+            "tool_use_id": tool_id,
+            "content": "Cargo.toml\ncrates/\n"
+        }]
+    }));
+
+    // Step 1 streams text on `sess_1`, then client disconnects mid-stream (soft-cancel with 220,893 total_tokens).
+    let sse_resp = post_turn(
+        &app,
+        "/v1/messages",
+        json!({
+            "model": "gemini-4-carbon-high",
+            "stream": true,
+            "max_tokens": 1024,
+            "tools": tools,
+            "messages": messages,
+        }),
+    )
+    .await;
+    assert_eq!(sse_resp.status(), StatusCode::OK);
+    let mut sse_body = sse_resp.into_body();
+    let mut saw_text_delta = false;
+    while let Some(Ok(frame)) = sse_body.frame().await {
+        if let Ok(bytes) = frame.into_data()
+            && String::from_utf8_lossy(&bytes).contains("Inspecting workspace files...")
+        {
+            saw_text_delta = true;
+            break;
+        }
+    }
+    assert!(
+        saw_text_delta,
+        "must receive streaming text delta before disconnecting"
+    );
+    drop(sse_body);
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let snap = state.pool.snapshot();
+        if snap.active_leased_sessions == 0 && snap.idle_cached_sessions == 1 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for soft-cancelled sess_1 to return to idle pool: {snap:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // Follow-up warm turn after `Esc` (discards partial assistant text, appends user prompt).
+    messages.push(json!({ "role": "user", "content": "Continue workspace summary." }));
+    let r2 = post_turn(
+        &app,
+        "/v1/messages",
+        json!({
+            "model": "gemini-4-carbon-high",
+            "max_tokens": 1024,
+            "tools": tools,
+            "messages": messages,
+        }),
+    )
+    .await;
+    assert_eq!(r2.status(), StatusCode::OK);
+    let b2: Value =
+        serde_json::from_slice(&r2.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(b2["content"][0]["text"], "Workspace check finished.");
+    assert_eq!(
+        state.pool.snapshot().idle_cached_sessions,
+        1,
+        "clamped cancel context must not trigger false compaction retirement of sess_1"
+    );
+
+    // Third warm turn confirms `sess_1` is still reused!
+    messages.push(json!({
+        "role": "assistant",
+        "content": [{ "type": "text", "text": "Workspace check finished." }]
+    }));
+    messages.push(json!({ "role": "user", "content": "One more check." }));
+    let r3 = post_turn(
+        &app,
+        "/v1/messages",
+        json!({
+            "model": "gemini-4-carbon-high",
+            "max_tokens": 1024,
+            "tools": tools,
+            "messages": messages,
+        }),
+    )
+    .await;
+    assert_eq!(r3.status(), StatusCode::OK);
+    let prompts = backend.recorded_prompts.lock().unwrap();
+    assert!(
+        prompts.iter().all(|p| p.session_id == "sess_1"),
+        "all turns must stay on warm sess_1 without false compaction retirement: {:?}",
+        prompts.iter().map(|p| &p.session_id).collect::<Vec<_>>()
+    );
+}

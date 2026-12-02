@@ -13,6 +13,17 @@ All notable changes to this project will be documented in this file.
 
 - Custom stateful provider profiles (`agy-acp`, `codex-app-server`, `grok-acp`) now default to isolated state directories under `~/.liftgate/providers/<id>/` instead of sharing the built-in CLI login directory. Existing custom stateful profiles created without an explicit `--data-dir` now authenticate independently in their isolated directories (`lg provider login <id>` / `lg provider login <id> --cli`). Built-in provider profiles keep their default CLI directories unless a `data_dir` override is configured.
 
+## [0.3.12] - 2026-12-03
+
+### Fixed
+
+- When a warm or tool-resumed `agy acp` session stays silent for 60–90 seconds, Liftgate replays the conversation once on a fresh worker within the original deadline. Fresh workers that stay silent time out after 90–150 seconds. Output and upstream errors already queued at the deadline take precedence over replay.
+- Cancelling a multi-step `agy acp` MCP turn clamps cumulative token usage to the active window so warm sessions are not falsely retired as compacted on the next turn, and the background worker bounds each cancel or close operation to 5 seconds.
+
+### Changed
+
+- Parallelize ThinLTO release codegen, trim dev/test dependency debuginfo to workspace line tables, run PR checks with `huacnlee/cargo`, `cargo-nextest` and `lld`/`rust-lld`, and move ARM64/cross release builds onto native ARM runners and zero-`apt-upgrade` toolchains.
+
 ## [0.3.11] - 2026-12-02
 
 ### Fixed

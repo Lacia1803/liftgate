@@ -132,6 +132,7 @@ pub async fn execute_normalized_turn_with_provider<B: AcpBackend>(
                     .accumulated_messages
                     .extend(std::mem::take(&mut req.messages));
                 return Ok(spawn_resumed_mcp_continuation(
+                    protocol,
                     backend,
                     promoted,
                     step_lease,
@@ -291,6 +292,7 @@ pub async fn execute_normalized_turn_with_provider<B: AcpBackend>(
                             checkout.promote_for_mcp_continuation(combined_len);
                         promoted.accumulated_messages = std::mem::take(&mut req.messages);
                         return Ok(spawn_resumed_mcp_continuation(
+                            protocol,
                             backend,
                             promoted,
                             step_lease,
@@ -754,178 +756,35 @@ pub async fn execute_normalized_turn_with_provider<B: AcpBackend>(
             }
         }
 
-        let nonce = gateway_process_tool_nonce();
-        let mut mcp_session_handle: Option<Arc<McpSessionHandle>> = None;
-        let (system_append, initial_tools_spill) = if !is_ephemeral_aux
-            && mcp_enabled
-            && let Some(ref mcp_srv) = cfg.mcp_server
-        {
-            let proto_hint = match protocol {
-                TaskProtocol::OpenaiResponses => ProtocolHint::OpenAiResponses,
-                TaskProtocol::AnthropicMessages => ProtocolHint::AnthropicMessages,
-            };
-            let catalog = liftgate_tool_virtualizer::partition_tools_with_config(
-                proto_hint,
-                &req.client_tools,
-                liftgate_tool_virtualizer::VirtualizerPlanConfig {
-                    session: crate::mcp_bridge::McpSessionOptions {
-                        enable_context_spill_reader: spill_store.is_some(),
-                    },
-                    target_mode:
-                        liftgate_tool_virtualizer::VirtualizationTargetMode::AcpLoopbackMcp,
-                    budget_override: None,
-                    disable_virtualization: !optimization.tool_virtualization,
-                    disable_code_mode_enhancements: !optimization.code_mode_enhancements,
-                },
-                &mut spill_store,
-            );
-            let out = if matches!(
-                optimization.mode(),
-                liftgate_types::provider::OptimizationMode::Passthrough
-            ) {
-                (req.system_instructions.clone().unwrap_or_default(), None)
-            } else {
-                build_session_system_append_for_mcp_with_spill_sink(
-                    req.system_instructions.as_deref(),
-                    McpBridgePromptSpec {
-                        bridged_tools: &catalog.bridged_pairs,
-                        virtualized_hubs: &catalog.virtualized_hubs,
-                        has_virtualized_dispatch: catalog.has_virtualized_dispatch,
-                        has_context_spill_reader: catalog.has_context_spill_reader,
-                        orchestrator: catalog.orchestrator_contract(),
-                    },
-                    web_cfg,
-                    &nonce,
-                    &mut spill_store,
-                )
-            };
-            let handle = mcp_srv.register_session(catalog);
-            handle.record_bridge_rules(&out.0);
-            mcp_session_handle = Some(handle);
-            out
-        } else {
-            build_session_system_append_with_spill_sink(
-                req.system_instructions.as_deref(),
-                &req.client_tools,
-                web_cfg,
-                &nonce,
-                &mut spill_store,
-            )
-        };
-
-        let created = if let Some(ref handle) = mcp_session_handle {
-            let created_mcp = timeout_at(
-                deadline,
-                backend.create_session_with_mcp(
-                    &system_append,
-                    std::slice::from_ref(handle.server_config()),
-                ),
-            )
-            .await
-            .map_err(|_| AcpError::TurnTimeout {
-                seconds: timeout_secs,
-            })??;
-            telemetry.record_mcp_session_registered(handle.catalog().is_passthrough);
-            created_mcp
-        } else {
-            timeout_at(deadline, backend.create_session(&system_append))
-                .await
-                .map_err(|_| AcpError::TurnTimeout {
-                    seconds: timeout_secs,
-                })??
-        };
-
-        let guard = SessionLeaseGuard::new_fresh(
-            created.session_id,
-            provider_id.clone(),
-            nonce,
-            resolved_model.clone(),
-            req.client_tools.clone(),
-            req.messages.len(),
-            Arc::clone(&pool),
-            Arc::clone(&backend),
-        )
-        .with_agy_backends(agy_backends.clone())
-        .with_mcp_handle(mcp_session_handle);
-
-        let outbound_messages = crate::provider_runtime::retain_outbound_media(
-            req.render_messages_for_outbound(0, req.detected_harness),
+        let bridge = cfg
+            .mcp_server
+            .as_deref()
+            .filter(|_| mcp_enabled && !is_ephemeral_aux)
+            .map(|server| (server, protocol));
+        let retire = is_ephemeral_aux || is_compaction_turn;
+        let plan = ColdSessionPlan::prepare(
+            &req,
+            &req.messages,
+            &resolved_model,
+            web_cfg,
             &optimization,
-        );
-        let prompt_blocks = build_acp_prompt_plan_with_options(
-            &outbound_messages,
-            guard.tool_nonce(),
-            true,
-            initial_tools_spill.as_deref(),
-            optimization.strip_billing_noise,
+            req.detected_harness,
+            bridge,
             &mut spill_store,
         )?;
-
-        timeout_at(
-            deadline,
-            configure_new_session(
-                backend.as_ref(),
-                guard.session_id(),
-                &resolved_model,
+        let (guard, prompt_blocks, route_meta) = plan
+            .open(
+                provider_id.clone(),
+                &backend,
+                agy_backends.clone(),
+                &pool,
                 &cfg.acp_mode,
-                created.modes.current_mode_id.as_deref(),
-            ),
-        )
-        .await
-        .map_err(|_| AcpError::TurnTimeout {
-            seconds: timeout_secs,
-        })??;
-
-        let route_meta = if is_ephemeral_aux {
-            TurnRoutingMetadata {
-                routing_strategy: LowCacheRoutingStrategy::ColdNewSession,
-                delta_start_index: 0,
-                session_turn_index: 1,
-                session_idle_ms: None,
-                previous_session_context_tokens: 0,
-                model_switched: false,
-                previous_model: None,
-                prefix_hash_hex: None,
-                base_state_hash_hex: String::new(),
-                acp_system_append: None,
-                tools_delta_xml: None,
-                distill_harness: None,
-            }
-        } else {
-            let cold_routing = compute_routing_plan(
-                req.system_instructions.as_deref(),
-                &req.client_tools,
-                web_cfg,
-                &resolved_model,
-                &req.messages,
-            );
-            let has_prior_assistant = req
-                .messages
-                .iter()
-                .any(|m| m.role == CanonicalRole::Assistant);
-            TurnRoutingMetadata {
-                routing_strategy: if has_prior_assistant {
-                    LowCacheRoutingStrategy::ColdMidConversationRebuild
-                } else {
-                    LowCacheRoutingStrategy::ColdNewSession
-                },
-                delta_start_index: 0,
-                session_turn_index: 1,
-                session_idle_ms: None,
-                previous_session_context_tokens: 0,
-                model_switched: false,
-                previous_model: None,
-                prefix_hash_hex: cold_routing
-                    .prefix_lookup
-                    .map(|(h, _)| format_conversation_hash_hex(&h)),
-                base_state_hash_hex: format_conversation_hash_hex(
-                    &cold_routing.base_state_hash_before_reply,
-                ),
-                acp_system_append: Some(system_append),
-                tools_delta_xml: initial_tools_spill,
-                distill_harness: req.distillation_harness(),
-            }
-        };
+                telemetry,
+                deadline,
+                timeout_secs,
+                retire,
+            )
+            .await?;
 
         Ok((
             guard,
@@ -952,7 +811,7 @@ pub async fn execute_normalized_turn_with_provider<B: AcpBackend>(
         };
 
     let active_model = lease.model_id().clone();
-    if !retire_after_turn && req.auxiliary_task.is_none() {
+    if session_reused && !retire_after_turn && req.auxiliary_task.is_none() {
         lease.set_in_flight_hashes(vec![
             hash_conversation_state(
                 req.system_instructions.as_deref(),
@@ -988,6 +847,9 @@ pub async fn execute_normalized_turn_with_provider<B: AcpBackend>(
     let acp_mode = cfg.acp_mode.clone();
     let worker = if lease.mcp_handle().is_some() {
         tokio::spawn(run_mcp_session_driver(
+            cfg.mcp_server.clone(),
+            protocol,
+            deadline,
             backend,
             Arc::downgrade(&pool),
             lease,
@@ -1006,6 +868,7 @@ pub async fn execute_normalized_turn_with_provider<B: AcpBackend>(
             timeout_secs,
             cap,
             spill_store,
+            optimization,
             events_tx,
             turn_cancel,
         ))
@@ -1029,6 +892,7 @@ pub async fn execute_normalized_turn_with_provider<B: AcpBackend>(
             timeout_secs,
             cap,
             spill_store,
+            optimization,
             events_tx,
             turn_cancel,
         ))

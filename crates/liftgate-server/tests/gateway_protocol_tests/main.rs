@@ -71,6 +71,7 @@ enum MockScript {
         message: String,
     },
     HangForever,
+    QueuedAtDeadline(String),
     SoftCancellableHang {
         cancel_rx: Arc<tokio::sync::Notify>,
         cancelled_usage: AcpUsage,
@@ -96,6 +97,10 @@ enum McpMockStep {
         thoughts: Vec<String>,
         chunks_template: Vec<String>,
         final_usage: AcpUsage,
+    },
+    StallUntilCancelled {
+        pre_updates: Vec<SessionUpdatePayload>,
+        entered_stall: Option<Arc<tokio::sync::Notify>>,
     },
 }
 
@@ -175,6 +180,7 @@ struct RecordedPrompt {
 struct MockAcpBackend {
     next_session_num: AtomicUsize,
     aborted_count: AtomicUsize,
+    fail_model_on_session: Option<&'static str>,
     soft_cancel_enabled: std::sync::atomic::AtomicBool,
     soft_cancel_notify_slot: Mutex<Option<Arc<tokio::sync::Notify>>>,
     session_cancel_notifiers: Mutex<std::collections::HashMap<String, Arc<tokio::sync::Notify>>>,
@@ -191,6 +197,7 @@ impl MockAcpBackend {
         Self {
             next_session_num: AtomicUsize::new(1),
             aborted_count: AtomicUsize::new(0),
+            fail_model_on_session: None,
             soft_cancel_enabled: std::sync::atomic::AtomicBool::new(false),
             soft_cancel_notify_slot: Mutex::new(None),
             session_cancel_notifiers: Mutex::new(std::collections::HashMap::new()),
@@ -271,9 +278,12 @@ impl AcpBackend for MockAcpBackend {
 
     async fn set_session_model(
         &self,
-        _session_id: &SessionId,
+        session_id: &SessionId,
         model_id: &ModelId,
     ) -> Result<(), AcpError> {
+        if self.fail_model_on_session == Some(session_id.as_str()) {
+            return Err(AcpError::TransportClosed);
+        }
         self.recorded_models
             .lock()
             .unwrap()
@@ -549,6 +559,28 @@ impl AcpBackend for MockAcpBackend {
                 code,
                 message,
             }),
+            MockScript::QueuedAtDeadline(text) => {
+                updates_tx
+                    .send(SessionUpdatePayload::Unknown)
+                    .await
+                    .unwrap();
+                updates_tx
+                    .send(SessionUpdatePayload::AgentMessageChunk {
+                        content: AcpChunkContent {
+                            content_type: "text".into(),
+                            text,
+                        },
+                    })
+                    .await
+                    .unwrap();
+                // Advance before yielding so the queue and watchdog become ready together.
+                tokio::time::advance(Duration::from_secs(60)).await;
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                Ok(PromptTurnResult {
+                    stop_reason: "end_turn".into(),
+                    ..Default::default()
+                })
+            }
             MockScript::HangForever => {
                 tokio::time::sleep(Duration::from_secs(3600)).await;
                 Ok(PromptTurnResult::default())
@@ -809,6 +841,32 @@ impl AcpBackend for MockAcpBackend {
                                 error: None,
                             });
                         }
+                        McpMockStep::StallUntilCancelled {
+                            pre_updates,
+                            entered_stall,
+                        } => {
+                            for mut upd in pre_updates {
+                                if let SessionUpdatePayload::AgentMessageChunk { content } =
+                                    &mut upd
+                                {
+                                    content.text = content.text.replace("{NONCE}", &nonce);
+                                }
+                                let _ = updates_tx.send(upd).await;
+                            }
+                            if let Some(n) = entered_stall {
+                                n.notify_waiters();
+                                n.notify_one();
+                            }
+                            tokio::select! {
+                                () = sess_cancel.notified() => {}
+                                () = tokio::time::sleep(Duration::from_secs(3600)) => {}
+                            }
+                            return Ok(PromptTurnResult {
+                                stop_reason: "cancelled".to_owned(),
+                                usage: cancelled_usage,
+                                error: None,
+                            });
+                        }
                     }
                 }
 
@@ -901,6 +959,17 @@ fn test_state(
         embedded_ui: &[],
         admin_shutdown: None,
     }
+}
+
+async fn post_turn(app: &axum::Router, uri: &str, body: Value) -> axum::response::Response {
+    let mut request = Request::post(uri).header("content-type", "application/json");
+    if uri == "/v1/responses" {
+        request = request.header("originator", "Codex Desktop");
+    }
+    app.clone()
+        .oneshot(request.body(Body::from(body.to_string())).unwrap())
+        .await
+        .unwrap()
 }
 
 fn test_app(backend: Arc<MockAcpBackend>, timeout_secs: u64) -> axum::Router {
