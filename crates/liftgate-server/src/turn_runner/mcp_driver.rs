@@ -31,6 +31,7 @@ pub(super) async fn run_mcp_session_driver<B: AcpBackend>(
     };
     let session_id = initial_lease.session_id().clone();
     let initial_context_used = initial_lease.last_context_used();
+    let agy_backends = initial_lease.agy_backends_clone();
 
     let mut call_rx_guard = mcp_handle.call_rx().lock().await;
     while call_rx_guard.try_recv().is_ok() {}
@@ -796,7 +797,8 @@ pub(super) async fn run_mcp_session_driver<B: AcpBackend>(
                                     step.lease = SessionLeaseGuard::from_raw_parts(
                                         raw_lease,
                                         Arc::clone(&backend),
-                                    );
+                                    )
+                                    .with_agy_backends(agy_backends.clone());
                                     step.task_guard = next_tg;
                                     step.req = next_req;
                                     step.web_cfg = next_wcfg;

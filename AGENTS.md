@@ -27,6 +27,7 @@ Workspace settings: `resolver = "3"`, `edition = "2024"`, `rust-version = "1.100
 - `liftgate-auto-update` → `liftgate-harness`: the zero-session-gated idle fleet scheduler, the `auto-update-state.json` ledger and supervised harness updaters. No HTTP, server or TUI dependencies.
 - `liftgate-harness`: synchronous per-harness adapters (`claude/`, `codex/`, `opencode/`, `omp/`, `pi/`, `dsh/`), structure-preserving YAML/TOML/JSON editors, displaced-config ledgers and executable/shim discovery. No async runtime, HTTP or server dependencies.
 - `liftgate-server` → the provider, catalog and telemetry crates below: HTTP/SSE ingress, provider-aware turn runners (`provider_runtime.rs`: stateless HTTP 0-RTT loop and stateful dialect dispatch), ACP transport, the session pool, provider-hosted web activity (no local URL fetch/search) and telemetry.
+  - `liftgate-agy-instances`: per-instance `agy acp` backend pool (`AgyBackendPool`, `ManagedAgyBackend`), revisioned backend caching, cancel-safe pending-spawn invalidation fencing, and isolated state directory helpers.
   - `liftgate-provider-registry`: `providers.json`, the credential vault, request routing, session-affinity and continuation / thinking-signature stores, typed `ProviderRegistryError` and atomic state writes. No async runtime or HTTP.
   - `liftgate-desktop-catalog`: shared Claude Desktop picker, profile generation and session slot bindings for the launcher and HTTP server.
   - `liftgate-acp-banners`: stream filtering and upstream error classification used by the direct and MCP turn runners.

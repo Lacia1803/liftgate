@@ -101,6 +101,21 @@ pub enum AcpError {
     Cancelled,
 }
 
+impl From<liftgate_agy_instances::AgyBackendResolveError<Self>> for AcpError {
+    fn from(err: liftgate_agy_instances::AgyBackendResolveError<Self>) -> Self {
+        match err {
+            liftgate_agy_instances::AgyBackendResolveError::Factory(inner) => inner,
+            liftgate_agy_instances::AgyBackendResolveError::Invalidated { provider_id } => {
+                Self::UpstreamAgentTerminated {
+                    detail: format!(
+                        "agy instance `{provider_id}` was modified or removed while starting"
+                    ),
+                }
+            }
+        }
+    }
+}
+
 fn format_optional_detail(detail: Option<&str>) -> String {
     match detail.map(str::trim).filter(|s| !s.is_empty()) {
         Some(text) => format!(": {text}"),

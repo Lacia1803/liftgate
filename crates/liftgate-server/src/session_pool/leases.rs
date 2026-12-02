@@ -47,6 +47,7 @@ pub struct IdleCheckoutGuard<B: AcpBackend> {
     pub(super) entry: Option<IdleSessionEntry>,
     pub(super) pool: Arc<SessionPool>,
     pub(super) backend: Arc<B>,
+    pub(super) agy_backends: Option<Arc<AgyBackendPool<B>>>,
 }
 
 impl<B: AcpBackend> IdleCheckoutGuard<B> {
@@ -56,7 +57,14 @@ impl<B: AcpBackend> IdleCheckoutGuard<B> {
             entry: Some(entry),
             pool,
             backend,
+            agy_backends: None,
         }
+    }
+
+    #[must_use]
+    pub fn with_agy_backends(mut self, agy_backends: Option<Arc<AgyBackendPool<B>>>) -> Self {
+        self.agy_backends = agy_backends;
+        self
     }
 
     /// Wraps a gracefully unwound suspended MCP session as an [`IdleCheckoutGuard`] so standard
@@ -97,7 +105,8 @@ impl<B: AcpBackend> IdleCheckoutGuard<B> {
             new_message_count,
             Arc::clone(&self.pool),
             Arc::clone(&self.backend),
-        );
+        )
+        .with_agy_backends(self.agy_backends.take());
         (lease, accumulated, accumulated_slots)
     }
 }
@@ -105,7 +114,8 @@ impl<B: AcpBackend> IdleCheckoutGuard<B> {
 impl<B: AcpBackend> Drop for IdleCheckoutGuard<B> {
     fn drop(&mut self) {
         if let Some(entry) = self.entry.take() {
-            self.pool.restore_idle_on_reject(entry, &*self.backend);
+            self.pool
+                .restore_idle_on_reject(entry, &*self.backend, self.agy_backends.as_deref());
         }
     }
 }
@@ -118,6 +128,7 @@ pub struct SuspendedCheckoutGuard<B: AcpBackend> {
     pub(super) entry: Option<SuspendedMcpEntry>,
     pub(super) pool: Arc<SessionPool>,
     pub(super) backend: Arc<B>,
+    pub(super) agy_backends: Option<Arc<AgyBackendPool<B>>>,
 }
 
 impl<B: AcpBackend> SuspendedCheckoutGuard<B> {
@@ -127,7 +138,14 @@ impl<B: AcpBackend> SuspendedCheckoutGuard<B> {
             entry: Some(entry),
             pool,
             backend,
+            agy_backends: None,
         }
+    }
+
+    #[must_use]
+    pub fn with_agy_backends(mut self, agy_backends: Option<Arc<AgyBackendPool<B>>>) -> Self {
+        self.agy_backends = agy_backends;
+        self
     }
 
     #[must_use]
@@ -189,6 +207,7 @@ impl<B: AcpBackend> SuspendedCheckoutGuard<B> {
             created_at_unix_ms: entry.created_at_unix_ms,
             pool: Arc::clone(&self.pool),
             backend: Arc::clone(&self.backend),
+            agy_backends: self.agy_backends.take(),
             armed: true,
         };
         let promoted = PromotedMcpSession {
@@ -216,7 +235,8 @@ impl<B: AcpBackend> SuspendedCheckoutGuard<B> {
 impl<B: AcpBackend> Drop for SuspendedCheckoutGuard<B> {
     fn drop(&mut self) {
         if let Some(entry) = self.entry.take() {
-            self.pool.park_suspended(entry, &*self.backend);
+            self.pool
+                .park_suspended(entry, &*self.backend, self.agy_backends.as_deref());
         }
     }
 }
@@ -268,6 +288,7 @@ pub struct SessionLeaseGuard<B: AcpBackend> {
     pub(super) created_at_unix_ms: u64,
     pub(super) pool: Arc<SessionPool>,
     pub(super) backend: Arc<B>,
+    pub(super) agy_backends: Option<Arc<AgyBackendPool<B>>>,
     armed: bool,
 }
 
@@ -322,8 +343,20 @@ impl<B: AcpBackend> SessionLeaseGuard<B> {
             created_at_unix_ms: now_ms,
             pool,
             backend,
+            agy_backends: None,
             armed: true,
         }
+    }
+
+    #[must_use]
+    pub fn with_agy_backends(mut self, agy_backends: Option<Arc<AgyBackendPool<B>>>) -> Self {
+        self.agy_backends = agy_backends;
+        self
+    }
+
+    #[must_use]
+    pub(crate) fn agy_backends_clone(&self) -> Option<Arc<AgyBackendPool<B>>> {
+        self.agy_backends.clone()
     }
 
     #[must_use]
@@ -384,6 +417,7 @@ impl<B: AcpBackend> SessionLeaseGuard<B> {
             created_at_unix_ms: cached.created_at_unix_ms,
             pool,
             backend,
+            agy_backends: None,
             armed: true,
         }
     }
@@ -427,6 +461,7 @@ impl<B: AcpBackend> SessionLeaseGuard<B> {
             created_at_unix_ms: raw.created_at_unix_ms,
             pool: Arc::clone(&raw.pool),
             backend,
+            agy_backends: None,
             armed: true,
         }
     }
@@ -545,7 +580,8 @@ impl<B: AcpBackend> SessionLeaseGuard<B> {
             last_active_unix_ms: now_ms,
             retained_bytes: 0,
         };
-        self.pool.park_suspended(entry, &*self.backend);
+        self.pool
+            .park_suspended(entry, &*self.backend, self.agy_backends.as_deref());
     }
 
     /// Disarms abort-on-drop and returns the healthy session to `pool` for future turns.
@@ -578,7 +614,8 @@ impl<B: AcpBackend> SessionLeaseGuard<B> {
             last_active_unix_ms: now_ms,
             retained_bytes: 0,
         };
-        self.pool.checkin(entry, &*self.backend);
+        self.pool
+            .checkin(entry, &*self.backend, self.agy_backends.as_deref());
     }
 
     pub fn set_in_flight_hashes(&self, hashes: Vec<ConversationHash>) {

@@ -4,6 +4,15 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- Multi-instance provider management across CLI, server, and dashboard: add or clone multiple independent instances of the same driver (`lg provider add --from <id>`, automatic default IDs and display names, `--data-dir` overrides, `lg provider remove <id> --purge`), sign in per instance (`lg provider login <id> [--cli]` and `lg agy login -P <id>`), and manage grouped instances with an Add Instance action in the web dashboard.
+- Extracted the per-instance `agy acp` backend coordinator (`AgyBackendPool`, `ManagedAgyBackend`, invalidation fencing, and state-directory helpers) into the `liftgate-agy-instances` workspace crate, re-exported at `liftgate_server::agy_instances`.
+
+### Changed
+
+- Custom stateful provider profiles (`agy-acp`, `codex-app-server`, `grok-acp`) now default to isolated state directories under `~/.liftgate/providers/<id>/` instead of sharing the built-in CLI login directory. Existing custom stateful profiles created without an explicit `--data-dir` now authenticate independently in their isolated directories (`lg provider login <id>` / `lg provider login <id> --cli`). Built-in provider profiles keep their default CLI directories unless a `data_dir` override is configured.
+
 ## [0.3.11] - 2026-12-02
 
 ### Fixed

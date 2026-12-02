@@ -57,7 +57,7 @@ pub struct AgyLaunch {
 
 /// Static-dispatch trait abstracting ACP agent operations so HTTP handlers & session pooling
 /// run with zero `dyn` overhead and deterministic mockability in tests.
-pub trait AcpBackend: Send + Sync + 'static {
+pub trait AcpBackend: liftgate_agy_instances::ManagedAgyBackend + Send + Sync + 'static {
     fn available_models(&self) -> Vec<AvailableModel>;
 
     /// How this backend starts `agy acp`, reused for `agy /usage` quota reads.
@@ -123,11 +123,6 @@ pub trait AcpBackend: Send + Sync + 'static {
         &self,
         session_id: &SessionId,
     ) -> impl Future<Output = Result<(), AcpError>> + Send;
-
-    /// Gracefully shuts down any background tasks and child subprocesses owned by this backend.
-    fn shutdown(&self) -> impl Future<Output = ()> + Send {
-        async {}
-    }
 
     /// Returns recent `agy acp` stderr lines emitted at or after `since_unix_ms`.
     fn recent_stderr_since(&self, _since_unix_ms: u64) -> Vec<String> {
@@ -304,15 +299,6 @@ impl<T: AcpBackend> AcpBackend for Option<T> {
             match fut {
                 Some(f) => f.await,
                 None => Ok(()),
-            }
-        }
-    }
-
-    fn shutdown(&self) -> impl Future<Output = ()> + Send {
-        let fut = self.as_ref().map(AcpBackend::shutdown);
-        async move {
-            if let Some(f) = fut {
-                f.await;
             }
         }
     }

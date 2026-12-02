@@ -4,6 +4,9 @@ use super::*;
 struct FakeAgyBackend(std::path::PathBuf);
 
 #[cfg(unix)]
+impl liftgate_server::agy_instances::ManagedAgyBackend for FakeAgyBackend {}
+
+#[cfg(unix)]
 impl AcpBackend for FakeAgyBackend {
     fn available_models(&self) -> Vec<AvailableModel> {
         Vec::new()

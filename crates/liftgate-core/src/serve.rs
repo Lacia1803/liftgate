@@ -556,7 +556,7 @@ pub async fn run_serve_with_hook(
         client.shutdown().await;
     }
     for extra_backend in agy_backends.drain_all() {
-        liftgate_server::acp_client::AcpBackend::shutdown(&*extra_backend).await;
+        liftgate_server::agy_instances::ManagedAgyBackend::shutdown(&*extra_backend).await;
     }
     pool.clear_for_shutdown();
     drop(app_state);

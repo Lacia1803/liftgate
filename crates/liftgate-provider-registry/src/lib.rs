@@ -31,7 +31,7 @@ pub use error::ProviderRegistryError;
 pub use persist::PersistError;
 pub use registry::{
     ProviderRegistry, ProviderSnapshot, ResolvedProvider, RouteHints, launch_revision,
-    provider_instance_dir, resolve_api_key, which_in_path,
+    provider_instance_dir, resolve_api_key, resolve_data_dir_against, which_in_path,
 };
 
 /// File names inside the Liftgate state directory (`~/.liftgate`).

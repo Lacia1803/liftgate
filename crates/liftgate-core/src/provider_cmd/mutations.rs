@@ -207,7 +207,7 @@ pub(super) async fn add_provider(
         profile.command = Some(bin);
     }
     if let Some(dir) = args.data_dir {
-        profile.data_dir = Some(dir);
+        profile.data_dir = normalize_cli_data_dir(&dir);
     }
     if let Some(raw) = args
         .proxy
@@ -378,6 +378,7 @@ pub(super) async fn login_provider(
                 exit_code: status.code().unwrap_or(1),
             });
         }
+        select_codex_cli_auth(&reg, profile)?;
         let sync = link.sync_local_change().await;
         let test = if args.no_test {
             None
@@ -520,6 +521,40 @@ pub(super) async fn set_enabled(
     })
 }
 
+fn normalize_cli_data_dir_with_base(
+    dir: &std::path::Path,
+    base: Option<&std::path::Path>,
+) -> Option<std::path::PathBuf> {
+    if dir.to_string_lossy().trim().is_empty() {
+        return None;
+    }
+    if let Some(cwd) = base {
+        Some(liftgate_server::provider_runtime::resolve_data_dir_against(
+            cwd, dir,
+        ))
+    } else {
+        Some(dir.to_path_buf())
+    }
+}
+
+fn normalize_cli_data_dir(dir: &std::path::Path) -> Option<std::path::PathBuf> {
+    let cwd = std::env::current_dir().ok();
+    normalize_cli_data_dir_with_base(dir, cwd.as_deref())
+}
+
+fn select_codex_cli_auth(
+    reg: &liftgate_server::provider_runtime::ProviderRuntimeRegistry,
+    mut profile: ProviderProfileConfig,
+) -> Result<(), CliError> {
+    let id = profile.id.clone();
+    if !matches!(profile.auth, ApiKeySource::None) || reg.has_stored_key(&id) {
+        profile.auth = ApiKeySource::None;
+        reg.upsert_provider(profile, Some(String::new()))
+            .map_err(registry_error)?;
+    }
+    Ok(())
+}
+
 pub(super) async fn remove_provider(
     state_paths: &StatePaths,
     link: &GatewayLink,
@@ -557,7 +592,7 @@ pub(super) async fn remove_provider(
                 }
             } else if dir.exists() {
                 hint = Some(format!(
-                    "Isolated profile data remains at `{}` (re-run with `--purge` or delete it manually).",
+                    "Isolated profile data was left at `{}`; delete it manually if no longer needed.",
                     dir.display()
                 ));
             }
@@ -582,4 +617,161 @@ pub(super) async fn remove_provider(
         sync,
         hint,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn unique_temp_dir(label: &str) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir = std::env::temp_dir().join(format!(
+            "liftgate-provider-mutations-{label}-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[tokio::test]
+    async fn remove_without_purge_leaves_managed_dir_and_does_not_suggest_rerunning_purge() {
+        let root = unique_temp_dir("remove-hint");
+        let state_paths = StatePaths::resolve(Some(root.clone())).unwrap();
+        let reg = load_local_registry(&state_paths).unwrap();
+
+        let id_keep = ProviderId::try_new("agy-keep").unwrap();
+        let prof_keep = ProviderProfileConfig::builtin(id_keep.clone(), ProviderDriverKind::AgyAcp);
+        let managed_keep = reg
+            .default_instance_data_dir(ProviderDriverKind::AgyAcp, &id_keep)
+            .unwrap();
+        std::fs::create_dir_all(&managed_keep).unwrap();
+        reg.upsert_provider(prof_keep, None).unwrap();
+
+        let id_purge = ProviderId::try_new("agy-purge").unwrap();
+        let prof_purge =
+            ProviderProfileConfig::builtin(id_purge.clone(), ProviderDriverKind::AgyAcp);
+        let managed_purge = reg
+            .default_instance_data_dir(ProviderDriverKind::AgyAcp, &id_purge)
+            .unwrap();
+        std::fs::create_dir_all(&managed_purge).unwrap();
+        reg.upsert_provider(prof_purge, None).unwrap();
+
+        let report_keep = remove_provider(
+            &state_paths,
+            &GatewayLink::Offline,
+            ProviderRemoveArgs {
+                id: "agy-keep".to_owned(),
+                purge: false,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(managed_keep.exists());
+        let hint = report_keep
+            .hint
+            .expect("should inform user where data remains");
+        assert!(hint.contains(&managed_keep.display().to_string()));
+        assert!(
+            !hint.contains("--purge"),
+            "hint must not instruct re-running --purge after profile removal: {hint}"
+        );
+
+        // Re-running remove with --purge on an already removed provider errors cleanly.
+        let retry = remove_provider(
+            &state_paths,
+            &GatewayLink::Offline,
+            ProviderRemoveArgs {
+                id: "agy-keep".to_owned(),
+                purge: true,
+            },
+        )
+        .await;
+        assert!(retry.is_err());
+
+        // Removing with --purge deletes the managed directory and emits no leftover hint.
+        let report_purge = remove_provider(
+            &state_paths,
+            &GatewayLink::Offline,
+            ProviderRemoveArgs {
+                id: "agy-purge".to_owned(),
+                purge: true,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!managed_purge.exists());
+        assert!(report_purge.hint.is_none());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn codex_cli_login_switches_stored_and_env_auth_to_none_and_clears_vault() {
+        let temp = unique_temp_dir("codex-cli-auth");
+        let reg = liftgate_server::provider_runtime::ProviderRuntimeRegistry::load_from_dir(
+            &temp,
+            &ModelId::fallback_primary(),
+            None,
+        )
+        .unwrap();
+
+        // Case 1: Codex profile with ApiKeySource::Stored and a vaulted key.
+        let stored_id = ProviderId::try_new("codex-stored").unwrap();
+        let mut stored_prof =
+            ProviderProfileConfig::builtin(stored_id.clone(), ProviderDriverKind::CodexAppServer);
+        stored_prof.auth = ApiKeySource::Stored;
+        reg.upsert_provider(stored_prof.clone(), Some("sk-old-secret".to_owned()))
+            .unwrap();
+        assert!(reg.has_stored_key(&stored_id));
+
+        select_codex_cli_auth(&reg, stored_prof).unwrap();
+        let after_stored = reg.profile(&stored_id).unwrap();
+        assert_eq!(after_stored.auth, ApiKeySource::None);
+        assert!(!reg.has_stored_key(&stored_id));
+        let (resolved_stored, _) = reg
+            .resolve(&liftgate_server::provider_runtime::RouteHints {
+                url_spec: Some("codex-stored"),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(resolved_stored.api_key.is_none());
+
+        // Case 2: Codex profile with ApiKeySource::Env.
+        let env_id = ProviderId::try_new("codex-env").unwrap();
+        let mut env_prof =
+            ProviderProfileConfig::builtin(env_id.clone(), ProviderDriverKind::CodexAppServer);
+        env_prof.auth = ApiKeySource::Env {
+            var: "OPENAI_API_KEY".to_owned(),
+        };
+        reg.upsert_provider(env_prof.clone(), None).unwrap();
+
+        select_codex_cli_auth(&reg, env_prof).unwrap();
+        let after_env = reg.profile(&env_id).unwrap();
+        assert_eq!(after_env.auth, ApiKeySource::None);
+        let (resolved_env, _) = reg
+            .resolve(&liftgate_server::provider_runtime::RouteHints {
+                url_spec: Some("codex-env"),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(resolved_env.api_key.is_none());
+
+        let _ = std::fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn normalize_cli_data_dir_resolves_relative_override_against_base() {
+        let base = std::env::temp_dir().join("liftgate-cli-cwd-base");
+        let resolved =
+            normalize_cli_data_dir_with_base(std::path::Path::new("./codex-work"), Some(&base))
+                .unwrap();
+        assert_eq!(resolved, base.join("codex-work"));
+        assert!(resolved.is_absolute());
+        assert_eq!(
+            normalize_cli_data_dir_with_base(std::path::Path::new("   "), Some(&base)),
+            None
+        );
+    }
 }

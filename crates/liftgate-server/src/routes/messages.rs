@@ -172,6 +172,7 @@ pub(super) async fn handle_anthropic_messages<B: AcpBackend>(
 
     let turn_stream = match execute_provider_aware_turn_with_affinity(
         agy_backend,
+        Some(Arc::clone(&state.agy_backends)),
         Arc::clone(&state.pool),
         &state.telemetry,
         &state.config,

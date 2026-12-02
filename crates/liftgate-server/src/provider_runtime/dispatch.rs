@@ -157,6 +157,7 @@ pub async fn execute_provider_aware_turn<B: AcpBackend>(
 ) -> Result<ActiveTurnStream, GatewayError> {
     execute_provider_aware_turn_with_affinity(
         backend,
+        None,
         pool,
         telemetry,
         cfg,
@@ -178,6 +179,7 @@ pub async fn execute_provider_aware_turn<B: AcpBackend>(
 )]
 pub async fn execute_provider_aware_turn_with_affinity<B: AcpBackend>(
     backend: Arc<B>,
+    agy_backends: Option<Arc<crate::agy_instances::AgyBackendPool<B>>>,
     pool: Arc<SessionPool>,
     telemetry: &Arc<TelemetryHub>,
     cfg: &GatewayRuntimeConfig,
@@ -238,6 +240,7 @@ pub async fn execute_provider_aware_turn_with_affinity<B: AcpBackend>(
         ProviderDriverKind::AgyAcp => {
             execute_normalized_turn_with_provider(
                 backend,
+                agy_backends,
                 pool,
                 telemetry,
                 cfg,

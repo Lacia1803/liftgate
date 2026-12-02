@@ -87,9 +87,21 @@ impl RegistryInner {
             .map(Path::to_path_buf)
     }
 
+    fn normalize_explicit_data_dir(&self, explicit: &Path) -> PathBuf {
+        if explicit.is_absolute() {
+            return clean_lexical_path(explicit);
+        }
+        if let Some(root) = self.state_root() {
+            return resolve_data_dir_against(&root, explicit);
+        }
+        std::env::current_dir()
+            .map(|cwd| resolve_data_dir_against(&cwd, explicit))
+            .unwrap_or_else(|_| clean_lexical_path(explicit))
+    }
+
     fn resolved_data_dir(&self, profile: &ProviderProfileConfig) -> Option<PathBuf> {
         if let Some(explicit) = profile.explicit_data_dir() {
-            return Some(explicit.to_path_buf());
+            return Some(self.normalize_explicit_data_dir(explicit));
         }
         if profile.uses_default_isolated_dir() {
             return self
@@ -189,6 +201,14 @@ impl ProviderRegistry {
         fallback_agy_model: &ModelId,
         default_proxy: Option<ProxyUrl>,
     ) -> Result<Self, ProviderRegistryError> {
+        let state_dir_buf = if state_dir.is_absolute() {
+            clean_lexical_path(state_dir)
+        } else {
+            std::env::current_dir()
+                .map(|cwd| resolve_data_dir_against(&cwd, state_dir))
+                .unwrap_or_else(|_| clean_lexical_path(state_dir))
+        };
+        let state_dir = state_dir_buf.as_path();
         let providers_path = state_dir.join(files::PROVIDERS);
         let credentials_path = state_dir.join(files::CREDENTIALS);
         let config = match read_json_strict::<ProviderRegistryConfig>(&providers_path)? {
@@ -375,11 +395,14 @@ impl ProviderRegistry {
     /// stored key, anything else stores it (trimmed) in `credentials.json`.
     pub fn upsert_provider(
         &self,
-        profile: ProviderProfileConfig,
+        mut profile: ProviderProfileConfig,
         secret: Option<String>,
     ) -> Result<(), ProviderRegistryError> {
         let (prov_write, cred_write) = {
             let mut guard = self.write_guard();
+            if let Some(explicit) = profile.explicit_data_dir() {
+                profile.data_dir = Some(guard.normalize_explicit_data_dir(explicit));
+            }
             let id = profile.id.as_str().to_owned();
             guard.config.upsert(profile);
             let cred_write = match secret {
@@ -806,6 +829,46 @@ fn persist<T: Serialize>(write: Option<(PathBuf, T)>) -> Result<(), ProviderRegi
     Ok(())
 }
 
+/// Lexically normalizes `.` and `..` path components without requiring the path to exist.
+fn clean_lexical_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut comps: Vec<Component<'_>> = Vec::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => match comps.last() {
+                Some(Component::Normal(_)) => {
+                    comps.pop();
+                }
+                Some(Component::RootDir | Component::Prefix(_)) => {}
+                Some(Component::ParentDir | Component::CurDir) | None => {
+                    comps.push(Component::ParentDir);
+                }
+            },
+            Component::Prefix(_) | Component::RootDir | Component::Normal(_) => {
+                comps.push(comp);
+            }
+        }
+    }
+    if comps.is_empty() {
+        PathBuf::from(".")
+    } else {
+        comps.iter().collect()
+    }
+}
+
+/// Resolves `dir` against `base` when `dir` is relative, cleaning lexical `.` and `..` segments
+/// without touching the filesystem.
+#[must_use]
+pub fn resolve_data_dir_against(base: &Path, dir: &Path) -> PathBuf {
+    let joined = if dir.is_absolute() {
+        dir.to_path_buf()
+    } else {
+        base.join(dir)
+    };
+    clean_lexical_path(&joined)
+}
+
 /// Returns the isolated per-instance state directory under `state_root` for `id`.
 #[must_use]
 pub fn provider_instance_dir(state_root: &Path, id: &ProviderId) -> PathBuf {
@@ -1148,6 +1211,39 @@ mod tests {
         assert_eq!(
             custom_summary.data_dir.as_deref(),
             Some(explicit_dir.display().to_string().as_str())
+        );
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn relative_data_dir_override_normalizes_against_state_root() {
+        let dir = std::env::temp_dir().join(format!("lg-rel-data-dir-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let reg =
+            ProviderRegistry::load_from_dir(&dir, &ModelId::fallback_primary(), None).unwrap();
+
+        let id = ProviderId::try_new("codex-rel").unwrap();
+        let mut profile =
+            ProviderProfileConfig::builtin(id.clone(), ProviderDriverKind::CodexAppServer);
+        profile.data_dir = Some(PathBuf::from("./codex-work"));
+
+        // Even before upsert (e.g. hand-edited providers.json), resolved_data_dir resolves
+        // relative paths stably against state_root.
+        let expected = dir.join("codex-work");
+        assert_eq!(reg.resolved_data_dir(&profile), Some(expected.clone()));
+        assert!(expected.is_absolute());
+
+        // Persisting via upsert_provider also stores the normalized absolute path.
+        reg.upsert_provider(profile, None).unwrap();
+        let persisted = reg.profile(&id).unwrap();
+        assert_eq!(persisted.data_dir.as_deref(), Some(expected.as_path()));
+
+        let reloaded =
+            ProviderRegistry::load_from_dir(&dir, &ModelId::fallback_primary(), None).unwrap();
+        assert_eq!(
+            reloaded.resolved_data_dir(&reloaded.profile(&id).unwrap()),
+            Some(expected)
         );
 
         let _ = std::fs::remove_dir_all(dir);

@@ -10,6 +10,8 @@ async fn agy_passthrough_mode_disables_tool_virtualization_spill_and_billing_noi
         mcp_urls: Mutex<Vec<String>>,
     }
 
+    impl liftgate_server::agy_instances::ManagedAgyBackend for RecordingAcpBackend {}
+
     impl AcpBackend for RecordingAcpBackend {
         fn available_models(&self) -> Vec<AvailableModel> {
             vec![AvailableModel {

@@ -443,3 +443,112 @@ async fn proxy_injection_rollback_and_idle_auto_update_hot_swap_end_to_end() {
     }
     let _ = fs::remove_dir_all(&temp);
 }
+
+#[test]
+fn bare_agy_login_target_honors_builtin_agy_profile_and_cli_proxy_precedence() {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let temp = std::env::temp_dir().join(format!(
+        "liftgate-agy-login-target-{}-{nanos}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&temp).unwrap();
+    let state_paths = StatePaths::resolve(Some(temp.clone())).unwrap();
+
+    // Without providers.json, bare `lg agy login` falls back to unisolated built-in defaults.
+    let default_target = resolve_agy_login_target(
+        &state_paths,
+        None,
+        &crate::cli::AgyLoginArgs {
+            install: false,
+            proxy: None,
+            no_restart: false,
+            provider: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(default_target.provider_id, "agy");
+    assert!(default_target.data_dir.is_none());
+    assert!(default_target.extra_args.is_empty());
+
+    // Configure built-in `agy` profile with custom data_dir, command, command_args, and proxy.
+    let custom_data_dir = temp.join("custom-agy-home");
+    let fake_bin = temp.join("custom-agy-bin");
+    fs::write(&fake_bin, "#!/bin/sh\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&fake_bin, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let reg = liftgate_server::provider_runtime::ProviderRuntimeRegistry::load_from_dir(
+        state_paths.root(),
+        &liftgate_types::config::ModelId::fallback_primary(),
+        None,
+    )
+    .unwrap();
+    let mut agy_profile = reg
+        .config_snapshot()
+        .get(&liftgate_types::provider::ProviderId::agy())
+        .cloned()
+        .unwrap();
+    agy_profile.data_dir = Some(custom_data_dir.clone());
+    agy_profile.command = Some(fake_bin.clone());
+    agy_profile.command_args = vec!["--custom-flag".to_owned()];
+    agy_profile.proxy = Some(ProxyUrl::try_new("http://127.0.0.1:9123").unwrap());
+    reg.upsert_provider(agy_profile, None).unwrap();
+
+    let profile_target = resolve_agy_login_target(
+        &state_paths,
+        None,
+        &crate::cli::AgyLoginArgs {
+            install: false,
+            proxy: None,
+            no_restart: false,
+            provider: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(profile_target.provider_id, "agy");
+    assert_eq!(
+        profile_target.data_dir.as_deref(),
+        Some(custom_data_dir.as_path())
+    );
+    assert!(custom_data_dir.exists());
+    assert_eq!(
+        profile_target.extra_args,
+        vec![
+            "--gemini-dir".to_owned(),
+            custom_data_dir.to_string_lossy().into_owned(),
+            "--custom-flag".to_owned(),
+        ]
+    );
+    assert_eq!(
+        profile_target.proxy.as_ref().map(ProxyUrl::as_str),
+        Some("http://127.0.0.1:9123")
+    );
+    let expected_bin = liftgate_server::platform::canonicalize_clean(&fake_bin);
+    assert_eq!(
+        profile_target.binary_path.as_deref(),
+        Some(expected_bin.as_path())
+    );
+
+    // CLI `--proxy` still takes precedence over the built-in `agy` profile proxy.
+    let cli_override_target = resolve_agy_login_target(
+        &state_paths,
+        None,
+        &crate::cli::AgyLoginArgs {
+            install: false,
+            proxy: Some("http://127.0.0.1:9999".to_owned()),
+            no_restart: false,
+            provider: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        cli_override_target.proxy.as_ref().map(ProxyUrl::as_str),
+        Some("http://127.0.0.1:9999")
+    );
+
+    let _ = fs::remove_dir_all(&temp);
+}

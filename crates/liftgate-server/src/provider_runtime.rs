@@ -13,8 +13,7 @@ use liftgate_provider_http::{
     pump_opened_driver_sse_step,
 };
 use liftgate_provider_registry::{
-    RouteHints, lookup_by_call_id_or_stem, normalize_tool_call_stem, push_affinity_key,
-    which_in_path,
+    lookup_by_call_id_or_stem, normalize_tool_call_stem, push_affinity_key, which_in_path,
 };
 use liftgate_provider_stateful::{
     adapters::{
@@ -88,7 +87,8 @@ const MAX_LOCAL_CONTINUATION_STEPS: usize = 8;
 
 pub use liftgate_provider_registry::{
     ProviderRegistry, ProviderRegistryError, ProviderSnapshot,
-    ResolvedProvider as ResolvedRequestProvider, StoredResponseContinuation,
+    ResolvedProvider as ResolvedRequestProvider, RouteHints, StoredResponseContinuation,
+    resolve_data_dir_against,
 };
 
 /// Gateway-side provider registry: the persisted [`ProviderRegistry`] (profiles, credentials,

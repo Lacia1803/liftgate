@@ -136,6 +136,7 @@ impl<B: AcpBackend> AppState<B> {
         self.agy_backends
             .resolve(profile, data_dir.as_deref(), proxy.as_ref())
             .await
+            .map_err(AcpError::from)
     }
 }
 

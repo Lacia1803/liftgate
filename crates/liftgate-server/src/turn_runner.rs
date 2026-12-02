@@ -225,6 +225,7 @@ pub async fn execute_normalized_turn<B: AcpBackend>(
 ) -> Result<ActiveTurnStream, GatewayError> {
     execute_normalized_turn_with_provider(
         backend,
+        None,
         pool,
         telemetry,
         cfg,

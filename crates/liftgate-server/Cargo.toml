@@ -12,6 +12,7 @@ test-support = ["liftgate-types/test-support", "liftgate-tool-virtualizer/test-s
 
 [dependencies]
 liftgate-acp-banners.workspace = true
+liftgate-agy-instances = { workspace = true }
 liftgate-desktop-catalog.workspace = true
 liftgate-context-capture = { workspace = true }
 liftgate-media-retention = { workspace = true }

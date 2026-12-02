@@ -223,6 +223,8 @@ impl MockAcpBackend {
     }
 }
 
+impl liftgate_server::agy_instances::ManagedAgyBackend for MockAcpBackend {}
+
 impl AcpBackend for MockAcpBackend {
     fn available_models(&self) -> Vec<AvailableModel> {
         mock_available_models()

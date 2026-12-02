@@ -776,6 +776,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "liftgate-agy-instances"
+version = "0.3.11"
+dependencies = [
+ "liftgate-provider-registry",
+ "liftgate-types",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "liftgate-auto-update"
 version = "0.3.11"
 dependencies = [
@@ -963,6 +973,7 @@ dependencies = [
  "http-body-util",
  "libc",
  "liftgate-acp-banners",
+ "liftgate-agy-instances",
  "liftgate-context-capture",
  "liftgate-desktop-catalog",
  "liftgate-media-retention",

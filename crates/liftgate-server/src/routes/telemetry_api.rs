@@ -25,8 +25,8 @@ fn build_telemetry_snapshot<B: AcpBackend>(state: &AppState<B>) -> GatewayTeleme
         state
             .agy_backends
             .cached_backend(active_prov_id.as_str())
-            .unwrap_or_else(|| Arc::clone(&state.backend))
-            .available_models()
+            .map(|b| b.available_models())
+            .unwrap_or_default()
     } else {
         Vec::new()
     };
@@ -136,12 +136,9 @@ pub(super) async fn handle_close_idle_session<B: AcpBackend>(
         return err.into_openai_response();
     }
 
-    let backend = state
+    let closed = state
         .pool
-        .session_provider_id(&session_id)
-        .and_then(|pid| state.agy_backends.cached_backend(&pid))
-        .unwrap_or_else(|| Arc::clone(&state.backend));
-    let closed = state.pool.close_idle_session(&session_id, &*backend);
+        .close_idle_session_with_pool(&session_id, &state.agy_backends);
     if closed {
         state.telemetry.notify_change();
     }

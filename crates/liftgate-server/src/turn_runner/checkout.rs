@@ -7,6 +7,7 @@ use super::*;
 )]
 pub async fn execute_normalized_turn_with_provider<B: AcpBackend>(
     backend: Arc<B>,
+    agy_backends: Option<Arc<crate::agy_instances::AgyBackendPool<B>>>,
     pool: Arc<SessionPool>,
     telemetry: &Arc<TelemetryHub>,
     cfg: &GatewayRuntimeConfig,
@@ -99,11 +100,9 @@ pub async fn execute_normalized_turn_with_provider<B: AcpBackend>(
 
     if !is_ephemeral_aux {
         if let Some(prev_resp_id) = req.previous_response_id.as_deref()
-            && let Some(susp_checkout) = pool.checkout_suspended_by_response_id(
-                &provider_id,
-                prev_resp_id,
-                Arc::clone(&backend),
-            )
+            && let Some(susp_checkout) = pool
+                .checkout_suspended_by_response_id(&provider_id, prev_resp_id, Arc::clone(&backend))
+                .map(|g| g.with_agy_backends(agy_backends.clone()))
         {
             if mcp_enabled
                 && susp_checkout.entry().model_id == resolved_model
@@ -163,11 +162,14 @@ pub async fn execute_normalized_turn_with_provider<B: AcpBackend>(
                 None
             };
             if let Some(unwound_entry) = unwound_opt {
-                pre_unwound_resp_checkout = Some(IdleCheckoutGuard::from_unwound(
-                    unwound_entry,
-                    Arc::clone(&pool),
-                    Arc::clone(&backend),
-                ));
+                pre_unwound_resp_checkout = Some(
+                    IdleCheckoutGuard::from_unwound(
+                        unwound_entry,
+                        Arc::clone(&pool),
+                        Arc::clone(&backend),
+                    )
+                    .with_agy_backends(agy_backends.clone()),
+                );
             } else if !saved_history.is_empty() {
                 req.prepend_history_with_slots(saved_history, saved_slots);
                 if req.detected_harness.is_none() {
@@ -207,7 +209,7 @@ pub async fn execute_normalized_turn_with_provider<B: AcpBackend>(
                 .and_then(|(h, delta_start)| {
                     pool.checkout_suspended_by_post_hash(&provider_id, &h, Arc::clone(&backend))
                         .map(|checkout| SuspHashMatch::PostTurn {
-                            checkout,
+                            checkout: checkout.with_agy_backends(agy_backends.clone()),
                             hash: h,
                             delta_start,
                         })
@@ -220,7 +222,7 @@ pub async fn execute_normalized_turn_with_provider<B: AcpBackend>(
                             Arc::clone(&backend),
                         )
                         .map(|checkout| SuspHashMatch::Compaction {
-                            checkout,
+                            checkout: checkout.with_agy_backends(agy_backends.clone()),
                             hash: h,
                             delta_start,
                         })
@@ -236,7 +238,7 @@ pub async fn execute_normalized_turn_with_provider<B: AcpBackend>(
                                 Arc::clone(&backend),
                             )
                             .map(|checkout| SuspHashMatch::PreStep {
-                                checkout,
+                                checkout: checkout.with_agy_backends(agy_backends.clone()),
                                 hash: h,
                                 delta_start,
                             })
@@ -253,7 +255,7 @@ pub async fn execute_normalized_turn_with_provider<B: AcpBackend>(
                                 )
                             })
                             .map(|checkout| SuspHashMatch::PreStep {
-                                checkout,
+                                checkout: checkout.with_agy_backends(agy_backends.clone()),
                                 hash: h,
                                 delta_start,
                             })
@@ -320,7 +322,8 @@ pub async fn execute_normalized_turn_with_provider<B: AcpBackend>(
                                 unwound_entry,
                                 Arc::clone(&pool),
                                 Arc::clone(&backend),
-                            ),
+                            )
+                            .with_agy_backends(agy_backends.clone()),
                             hash,
                             delta_start,
                         ));
@@ -342,7 +345,8 @@ pub async fn execute_normalized_turn_with_provider<B: AcpBackend>(
                                 unwound_entry,
                                 Arc::clone(&pool),
                                 Arc::clone(&backend),
-                            ),
+                            )
+                            .with_agy_backends(agy_backends.clone()),
                             hash,
                             delta_start,
                         ));
@@ -364,7 +368,8 @@ pub async fn execute_normalized_turn_with_provider<B: AcpBackend>(
                                 unwound_entry,
                                 Arc::clone(&pool),
                                 Arc::clone(&backend),
-                            ),
+                            )
+                            .with_agy_backends(agy_backends.clone()),
                             hash,
                             delta_start,
                         ));
@@ -390,6 +395,7 @@ pub async fn execute_normalized_turn_with_provider<B: AcpBackend>(
                             prev_resp_id,
                             Arc::clone(&backend),
                         )
+                        .map(|g| g.with_agy_backends(agy_backends.clone()))
                     })
             });
             if let Some(checkout) = resp_checkout_opt {
@@ -525,7 +531,13 @@ pub async fn execute_normalized_turn_with_provider<B: AcpBackend>(
                     .prefix_lookup
                     .and_then(|(prefix_hash, delta_start)| {
                         pool.checkout_by_hash(&provider_id, &prefix_hash, Arc::clone(&backend))
-                            .map(|checkout| (checkout, prefix_hash, delta_start))
+                            .map(|checkout| {
+                                (
+                                    checkout.with_agy_backends(agy_backends.clone()),
+                                    prefix_hash,
+                                    delta_start,
+                                )
+                            })
                     })
                     .or_else(|| {
                         routing
@@ -536,7 +548,13 @@ pub async fn execute_normalized_turn_with_provider<B: AcpBackend>(
                                     &cancel_hash,
                                     Arc::clone(&backend),
                                 )
-                                .map(|checkout| (checkout, cancel_hash, delta_start))
+                                .map(|checkout| {
+                                    (
+                                        checkout.with_agy_backends(agy_backends.clone()),
+                                        cancel_hash,
+                                        delta_start,
+                                    )
+                                })
                             })
                     })
                     .or_else(|| {
@@ -548,7 +566,13 @@ pub async fn execute_normalized_turn_with_provider<B: AcpBackend>(
                                     &prefix_hash,
                                     Arc::clone(&backend),
                                 )
-                                .map(|checkout| (checkout, prefix_hash, delta_start))
+                                .map(|checkout| {
+                                    (
+                                        checkout.with_agy_backends(agy_backends.clone()),
+                                        prefix_hash,
+                                        delta_start,
+                                    )
+                                })
                             })
                     })
             });
@@ -641,7 +665,13 @@ pub async fn execute_normalized_turn_with_provider<B: AcpBackend>(
                                 &dialogue_hash,
                                 Arc::clone(&backend),
                             )
-                            .map(|checkout| (checkout, dialogue_hash, delta_start))
+                            .map(|checkout| {
+                                (
+                                    checkout.with_agy_backends(agy_backends.clone()),
+                                    dialogue_hash,
+                                    delta_start,
+                                )
+                            })
                         })
                 });
 
@@ -815,6 +845,7 @@ pub async fn execute_normalized_turn_with_provider<B: AcpBackend>(
             Arc::clone(&pool),
             Arc::clone(&backend),
         )
+        .with_agy_backends(agy_backends.clone())
         .with_mcp_handle(mcp_session_handle);
 
         let outbound_messages = crate::provider_runtime::retain_outbound_media(

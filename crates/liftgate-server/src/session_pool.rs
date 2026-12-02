@@ -18,6 +18,7 @@ use tokio::sync::{oneshot, watch};
 
 use crate::{
     acp_client::AcpBackend,
+    agy_instances::AgyBackendPool,
     codex_rollover::RolloverLedger,
     mcp_bridge::{McpSessionHandle, McpToolCallReply},
     telemetry::unix_timestamp_ms,
@@ -307,7 +308,7 @@ impl PoolInner {
             .saturating_add(self.suspended_sessions.len())
     }
 
-    fn evict_oldest_cached_slot(&mut self) -> Option<SessionId> {
+    fn evict_oldest_cached_slot(&mut self) -> Option<(String, SessionId)> {
         let evict_idle = match (self.idle_sessions.front(), self.suspended_sessions.front()) {
             (Some(idle), Some(susp)) => idle.last_active_unix_ms <= susp.last_active_unix_ms,
             (Some(_), None) => true,
@@ -318,12 +319,12 @@ impl PoolInner {
             let old = self.idle_sessions.pop_front()?;
             self.retained_idle_bytes = self.retained_idle_bytes.saturating_sub(old.retained_bytes);
             self.total_sessions_closed_or_evicted += 1;
-            Some(old.session_id)
+            Some((old.provider_id, old.session_id))
         } else {
             let old = self.suspended_sessions.pop_front()?;
             self.retained_idle_bytes = self.retained_idle_bytes.saturating_sub(old.retained_bytes);
             self.total_sessions_closed_or_evicted += 1;
-            Some(old.session_id)
+            Some((old.provider_id, old.session_id))
         }
     }
 }

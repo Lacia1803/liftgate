@@ -41,6 +41,8 @@ use tower::ServiceExt;
 
 struct DummyAcpBackend;
 
+impl liftgate_server::agy_instances::ManagedAgyBackend for DummyAcpBackend {}
+
 impl AcpBackend for DummyAcpBackend {
     fn available_models(&self) -> Vec<AvailableModel> {
         vec![AvailableModel {

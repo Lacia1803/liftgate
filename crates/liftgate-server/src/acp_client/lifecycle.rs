@@ -315,6 +315,12 @@ const fn should_respawn_on_session_new_error(err: &AcpError) -> bool {
     )
 }
 
+impl liftgate_agy_instances::ManagedAgyBackend for LiveAcpClient {
+    async fn shutdown(&self) {
+        LiveAcpClient::shutdown(self).await;
+    }
+}
+
 impl AcpBackend for Arc<LiveAcpClient> {
     fn available_models(&self) -> Vec<AvailableModel> {
         self.models_rx.borrow().to_vec()
@@ -450,10 +456,6 @@ impl AcpBackend for Arc<LiveAcpClient> {
 
     async fn close_session(&self, session_id: &SessionId) -> Result<(), AcpError> {
         self.close_session_inner(session_id).await
-    }
-
-    async fn shutdown(&self) {
-        LiveAcpClient::shutdown(self).await;
     }
 
     fn recent_stderr_since(&self, since_unix_ms: u64) -> Vec<String> {

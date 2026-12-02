@@ -20,6 +20,8 @@ impl InstanceMockBackend {
     }
 }
 
+impl liftgate_server::agy_instances::ManagedAgyBackend for InstanceMockBackend {}
+
 impl AcpBackend for InstanceMockBackend {
     fn available_models(&self) -> Vec<AvailableModel> {
         self.models.clone()
@@ -117,6 +119,14 @@ fn build_multi_instance_state(
     reg_cfg: ProviderRegistryConfig,
     state_root: Option<&std::path::Path>,
 ) -> MultiInstanceFixture {
+    build_multi_instance_state_with_limits(reg_cfg, state_root, GatewayLimits::default())
+}
+
+fn build_multi_instance_state_with_limits(
+    reg_cfg: ProviderRegistryConfig,
+    state_root: Option<&std::path::Path>,
+    limits: GatewayLimits,
+) -> MultiInstanceFixture {
     let default_aborted = Arc::new(AtomicUsize::new(0));
     let work_aborted = Arc::new(AtomicUsize::new(0));
     let default_backend = Arc::new(InstanceMockBackend::new(
@@ -164,7 +174,6 @@ fn build_multi_instance_state(
     };
     let telemetry = Arc::new(TelemetryHub::new());
     telemetry.set_provider_registry(Arc::new(registry));
-    let limits = GatewayLimits::default();
     let state = AppState {
         backend: Arc::clone(&default_backend),
         agy_backends: Arc::new(
@@ -660,4 +669,199 @@ async fn idle_reaper_routes_aborts_to_owning_agy_instance_backend() {
     assert_eq!(reaped, 2);
     assert_eq!(default_backend.aborted_count.load(Ordering::SeqCst), 1);
     assert_eq!(work_aborted.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn cross_instance_eviction_aborts_owning_backend_not_incoming() {
+    let mut reg_cfg = ProviderRegistryConfig::default();
+    let mut agy2_prof = ProviderProfileConfig::builtin(
+        ProviderId::try_new("agy-2").unwrap(),
+        ProviderDriverKind::AgyAcp,
+    );
+    agy2_prof.data_dir = Some(std::path::PathBuf::from("/tmp/agy-2-evict-pool"));
+    reg_cfg.upsert(agy2_prof);
+
+    let limits = GatewayLimits::try_new(16 * 1024 * 1024, 8 * 1024 * 1024, 128, 1, 32, 60).unwrap();
+    let MultiInstanceFixture {
+        state,
+        default_backend,
+        spawn_log: _,
+        work_aborted: agy2_aborted,
+    } = build_multi_instance_state_with_limits(reg_cfg, None, limits);
+    let app = build_router(state.clone());
+
+    // 1. Seed 1 idle session on built-in `agy`.
+    let resp1 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/p/agy/v1/responses")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "model": "gemini-4-carbon-high",
+                        "stream": false,
+                        "input": "first agy turn"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp1.status(), StatusCode::OK);
+    assert_eq!(default_backend.aborted_count.load(Ordering::SeqCst), 0);
+    assert_eq!(agy2_aborted.load(Ordering::SeqCst), 0);
+
+    // 2. Run a turn on `agy-2`, filling `max_idle_sessions = 1` and evicting `agy`'s idle slot.
+    let resp2 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/p/agy-2/v1/responses")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "model": "gemini-4-carbon-high",
+                        "stream": false,
+                        "input": "evict agy via agy-2"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp2.status(), StatusCode::OK);
+    assert_eq!(
+        default_backend.aborted_count.load(Ordering::SeqCst),
+        1,
+        "evicting `agy`'s idle session must abort on `agy`'s backend"
+    );
+    assert_eq!(
+        agy2_aborted.load(Ordering::SeqCst),
+        0,
+        "incoming `agy-2` backend must not receive abort for `agy`'s session"
+    );
+
+    // 3. Conversely, running a new turn on `agy` evicts `agy-2`'s slot and aborts on `agy-2`.
+    let resp3 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/p/agy/v1/responses")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "model": "gemini-4-carbon-high",
+                        "stream": false,
+                        "input": "evict agy-2 via agy"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp3.status(), StatusCode::OK);
+    assert_eq!(default_backend.aborted_count.load(Ordering::SeqCst), 1);
+    assert_eq!(agy2_aborted.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn telemetry_snapshot_does_not_borrow_default_agy_models_for_unspawned_instance() {
+    let mut reg_cfg = ProviderRegistryConfig::default();
+    let mut work_prof = ProviderProfileConfig::builtin(
+        ProviderId::try_new("agy-work").unwrap(),
+        ProviderDriverKind::AgyAcp,
+    );
+    work_prof.data_dir = Some(std::path::PathBuf::from("/tmp/agy-work-telemetry"));
+    reg_cfg.upsert(work_prof);
+    reg_cfg.active_provider = ProviderId::try_new("agy-work").unwrap();
+
+    let MultiInstanceFixture {
+        state,
+        default_backend: _,
+        spawn_log: _,
+        work_aborted: _,
+    } = build_multi_instance_state(reg_cfg, None);
+    let app = build_router(state.clone());
+
+    // Before `agy-work` is spawned, telemetry must not borrow `default_backend`'s live catalog.
+    assert!(state.agy_backends.cached_backend("agy-work").is_none());
+    let before: Value = serde_json::from_slice(
+        &to_bytes(
+            app.clone()
+                .oneshot(
+                    Request::builder()
+                        .method("GET")
+                        .uri("/api/telemetry/snapshot")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+                .into_body(),
+            usize::MAX,
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    let before_models = before["available_models"].as_array().unwrap();
+    assert!(
+        !before_models.iter().any(|m| m["name"] == "Default Carbon"),
+        "unspawned custom agy instance must not borrow default agy's live model catalog: {before_models:?}"
+    );
+
+    // Once `agy-work` spawns, telemetry surfaces `agy-work`'s own live models.
+    let turn = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/p/agy-work/v1/responses")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "model": "gemini-4-carbon-high",
+                        "stream": false,
+                        "input": "spawn agy-work"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(turn.status(), StatusCode::OK);
+
+    let after: Value = serde_json::from_slice(
+        &to_bytes(
+            app.oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/telemetry/snapshot")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+            .into_body(),
+            usize::MAX,
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    let after_models = after["available_models"].as_array().unwrap();
+    assert!(
+        after_models
+            .iter()
+            .any(|m| m["modelId"] == "work-only-model"),
+        "spawned agy-work instance should expose its own live models: {after_models:?}"
+    );
 }
