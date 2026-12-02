@@ -120,6 +120,9 @@ async fn agy_passthrough_mode_disables_tool_virtualization_spill_and_billing_noi
     let pool = Arc::new(SessionPool::new(limits));
     let router = build_router(AppState {
         backend: Arc::clone(&backend),
+        agy_backends: Arc::new(liftgate_server::agy_instances::AgyBackendPool::single(
+            Arc::clone(&backend),
+        )),
         pool: Arc::clone(&pool),
         telemetry: Arc::clone(&telemetry),
         config: GatewayRuntimeConfig {

@@ -85,6 +85,7 @@ pub(super) async fn unwind_suspended_to_idle_entry<B: AcpBackend>(
                 std::mem::take(&mut entry.accumulated_developer_slots);
             Some(IdleSessionEntry {
                 session_id: sid,
+                provider_id: entry.provider_id,
                 tool_nonce: entry.tool_nonce,
                 model_id: entry.model_id,
                 mcp_handle: Some(mcp_handle),

@@ -133,8 +133,12 @@ for raw in sys.stdin:
         .unwrap();
     let telemetry = Arc::new(TelemetryHub::new());
     telemetry.set_provider_registry(Arc::new(ProviderRuntimeRegistry::in_memory(reg_cfg, None)));
+    let backend = Arc::new(DummyAcpBackend);
     let router = build_router(AppState {
-        backend: Arc::new(DummyAcpBackend),
+        backend: Arc::clone(&backend),
+        agy_backends: Arc::new(liftgate_server::agy_instances::AgyBackendPool::single(
+            Arc::clone(&backend),
+        )),
         pool: Arc::new(SessionPool::new(limits)),
         telemetry: Arc::clone(&telemetry),
         config: GatewayRuntimeConfig {

@@ -18,6 +18,9 @@ async fn pre_body_auth_payload_caps_and_aggregate_memory_budgets_hold() {
     let backend = Arc::new(MockAcpBackend::new(scripts));
     let state = AppState {
         backend: Arc::clone(&backend),
+        agy_backends: Arc::new(liftgate_server::agy_instances::AgyBackendPool::single(
+            Arc::clone(&backend),
+        )),
         pool: Arc::new(SessionPool::new(limits)),
         telemetry: Arc::new(TelemetryHub::new()),
         config: GatewayRuntimeConfig {
@@ -289,7 +292,11 @@ async fn pre_body_auth_payload_caps_and_aggregate_memory_budgets_hold() {
     {
         let guard = state
             .pool
-            .checkout_by_response_id(&last_stateful_resp_id, Arc::clone(&backend))
+            .checkout_by_response_id(
+                liftgate_types::provider::ProviderId::AGY,
+                &last_stateful_resp_id,
+                Arc::clone(&backend),
+            )
             .expect("warm stateful session must still be cached");
         drop(guard);
     }

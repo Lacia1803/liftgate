@@ -86,10 +86,25 @@ pub(super) fn execute_stateful_dialect_turn(
             &resolved.optimization,
         ));
 
+    let data_dir = telemetry
+        .provider_registry()
+        .resolved_data_dir(&resolved.profile);
+    if let Some(ref dir) = data_dir
+        && let Err(err) = crate::agy_instances::ensure_instance_dir(dir)
+    {
+        tracing::warn!(
+            provider_id = %provider_id_str,
+            path = %dir.display(),
+            %err,
+            "failed to create isolated provider data_dir"
+        );
+    }
+
     let env = stateful_child_env(
         &resolved.profile,
         resolved.api_key.as_deref(),
         resolved.effective_proxy.as_ref(),
+        data_dir.as_deref(),
     );
 
     let spawn_cfg = StdioSpawnConfig {

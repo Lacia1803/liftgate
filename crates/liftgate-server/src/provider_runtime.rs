@@ -279,6 +279,16 @@ impl ProviderRuntimeRegistry {
         &self.stateful_pool
     }
 
+    /// Evicts all pooled stateful sessions for `provider_id`.
+    pub fn evict_stateful_provider(&self, provider_id: &str) -> usize {
+        self.stateful_pool.evict_provider(provider_id)
+    }
+
+    /// Evicts all pooled stateful sessions across every provider.
+    pub fn evict_all_stateful_providers(&self) -> usize {
+        self.stateful_pool.evict_all()
+    }
+
     /// Resolves the provider for a non-turn request (model catalogs, token counting).
     pub fn resolve_for_request(
         &self,

@@ -35,6 +35,7 @@ pub const DEFAULT_MAX_IDLE_SESSION_AGE_MS: u64 = 45 * 60 * 1_000;
 #[derive(Clone, Debug)]
 pub struct IdleSessionEntry {
     pub session_id: SessionId,
+    pub provider_id: String,
     pub tool_nonce: Arc<str>,
     pub model_id: ModelId,
     pub mcp_handle: Option<Arc<McpSessionHandle>>,
@@ -78,6 +79,7 @@ impl IdleSessionEntry {
 
         std::mem::size_of::<Self>()
             .saturating_add(self.session_id.as_str().len())
+            .saturating_add(self.provider_id.len())
             .saturating_add(self.tool_nonce.len())
             .saturating_add(self.model_id.as_str().len())
             .saturating_add(self.last_response_id.as_deref().map_or(0, str::len))
@@ -132,6 +134,7 @@ pub(crate) enum McpDriverCommand {
 /// Parked ACP session whose `session/prompt` is actively suspended inside a loopback MCP `tools/call`.
 pub struct SuspendedMcpEntry {
     pub session_id: SessionId,
+    pub provider_id: String,
     pub tool_nonce: Arc<str>,
     pub model_id: ModelId,
     pub mcp_handle: Arc<McpSessionHandle>,
@@ -189,6 +192,7 @@ impl SuspendedMcpEntry {
 
         std::mem::size_of::<Self>()
             .saturating_add(self.session_id.as_str().len())
+            .saturating_add(self.provider_id.len())
             .saturating_add(self.tool_nonce.len())
             .saturating_add(self.model_id.as_str().len())
             .saturating_add(self.last_response_id.as_deref().map_or(0, str::len))
@@ -234,6 +238,7 @@ pub(crate) struct SuspendedMcpTurn {
 
 #[derive(Clone, Debug)]
 struct ActiveLeaseMeta {
+    provider_id: String,
     model_id: ModelId,
     in_flight_hashes: Vec<ConversationHash>,
     turn_count: u64,

@@ -105,7 +105,29 @@ pub(super) async fn handle_test_provider<B: AcpBackend>(
         return invalid_provider_id_response();
     };
     let registry = state.telemetry.provider_registry();
-    match registry.probe_provider(&id, state.backend.as_ref()).await {
+    let probe_res = if let Some(profile) = registry.profile(&id)
+        && profile.driver == ProviderDriverKind::AgyAcp
+    {
+        match state.resolve_agy_backend(&profile).await {
+            Ok(agy_backend) => registry.probe_provider(&id, agy_backend.as_ref()).await,
+            Err(err) => {
+                tracing::warn!(provider = %id, error = ?err, "failed to start agy instance for probe");
+                return (
+                    StatusCode::BAD_GATEWAY,
+                    Json(json!({
+                        "ok": false,
+                        "provider_id": id.as_str(),
+                        "kind": "spawn_failed",
+                        "error": liftgate_types::error::format_error_chain(&err),
+                    })),
+                )
+                    .into_response();
+            }
+        }
+    } else {
+        registry.probe_provider(&id, state.backend.as_ref()).await
+    };
+    match probe_res {
         Ok(report) => Json(report).into_response(),
         Err(err) => {
             tracing::warn!(provider = %id, error = ?err, "provider connectivity probe failed");
@@ -130,10 +152,20 @@ pub(super) async fn handle_reload_providers<B: AcpBackend>(
     if let Err(err) = check_auth(&headers, state.config.api_key.as_deref()) {
         return err.into_openai_response();
     }
+    let prev_agy_rev = builtin_agy_revision(&state.telemetry.provider_registry());
     match state.telemetry.provider_registry().reload_from_disk() {
         Ok(reloaded) => {
             let registry = state.telemetry.provider_registry();
-            registry.forget_removed_quota(&registry.profiles_with_effective_proxy());
+            let profiles = registry.profiles_with_effective_proxy();
+            evict_stale_provider_runtimes(&state, &registry, &profiles);
+            if builtin_agy_revision(&registry) != prev_agy_rev {
+                state.pool.evict_provider_sessions(
+                    liftgate_types::provider::ProviderId::AGY,
+                    &*state.backend,
+                );
+            }
+            registry.evict_all_stateful_providers();
+            registry.forget_removed_quota(&profiles);
             tokio::spawn(async move { registry.refresh_http_catalogs(None).await });
             state.telemetry.notify_change();
             Json(json!({ "ok": true, "reloaded": reloaded })).into_response()
@@ -243,16 +275,29 @@ pub(super) async fn handle_get_provider_templates<B: AcpBackend>(
     if let Err(err) = check_auth_with_query(&headers, &uri, state.config.api_key.as_deref()) {
         return err.into_openai_response();
     }
+    let registry = state.telemetry.provider_registry();
     let templates: Vec<_> = liftgate_types::provider::ProviderDriverKind::ALL
         .iter()
         .map(|driver| {
-            let placeholder = liftgate_types::provider::ProviderId::try_new(driver.as_str().replace('_', "-"))
-                .unwrap_or_default();
+            let suggested_id = registry.next_default_instance_id(*driver);
+            let suggested_display_name = driver.default_instance_display_name(&suggested_id);
+            let default_data_dir = registry
+                .default_instance_data_dir(*driver, &suggested_id)
+                .map(|p| p.display().to_string());
+            let mut profile = liftgate_types::provider::ProviderProfileConfig::builtin(
+                suggested_id.clone(),
+                *driver,
+            );
+            profile.display_name = suggested_display_name.clone();
             json!({
                 "driver": driver,
                 "display_name": driver.display_name(),
                 "family": driver.family(),
-                "profile": liftgate_types::provider::ProviderProfileConfig::builtin(placeholder, *driver),
+                "suggested_id": suggested_id.as_str(),
+                "suggested_display_name": suggested_display_name,
+                "default_data_dir": default_data_dir,
+                "uses_isolated_state_dir": driver.uses_isolated_state_dir(),
+                "profile": profile,
             })
         })
         .collect();
@@ -278,11 +323,14 @@ pub(super) async fn handle_get_provider_detail<B: AcpBackend>(
         }
         .into_openai_response();
     };
+    let resolved_data_dir = registry.resolved_data_dir(&profile);
     Json(json!({
         "profile": profile,
         "builtin": liftgate_types::provider::ProviderId::is_builtin_id_or_alias(id.as_str()),
         "has_stored_key": registry.has_stored_key(&id),
         "status": registry.readiness(&id),
+        "resolved_data_dir": resolved_data_dir.as_ref().map(|p| p.display().to_string()),
+        "isolated_state": resolved_data_dir.is_some(),
         "catalog": registry.catalog_for(&id).unwrap_or_default(),
         "default_catalog": registry.default_catalog_for(&id).unwrap_or_default(),
     }))
@@ -303,6 +351,9 @@ pub(super) async fn handle_upsert_provider<B: AcpBackend>(
     };
     let registry = state.telemetry.provider_registry();
     let id = payload.profile.id.clone();
+    let prev_agy_rev = (id == liftgate_types::provider::ProviderId::agy())
+        .then(|| builtin_agy_revision(&registry))
+        .flatten();
     if payload.create && registry.profile(&id).is_some() {
         return (
             StatusCode::CONFLICT,
@@ -312,6 +363,16 @@ pub(super) async fn handle_upsert_provider<B: AcpBackend>(
     }
     if let Err(err) = registry.upsert_provider(payload.profile, payload.api_key) {
         return registry_error_response(err);
+    }
+    let profiles = registry.profiles_with_effective_proxy();
+    evict_stale_provider_runtimes(&state, &registry, &profiles);
+    registry.evict_stateful_provider(id.as_str());
+    if id == liftgate_types::provider::ProviderId::agy()
+        && builtin_agy_revision(&registry) != prev_agy_rev
+    {
+        state
+            .pool
+            .evict_provider_sessions(id.as_str(), &*state.backend);
     }
     let refresh = state.telemetry.provider_registry();
     let refresh_id = id.clone();
@@ -339,7 +400,20 @@ pub(super) async fn handle_remove_provider<B: AcpBackend>(
     match registry.remove_provider(&id) {
         Ok(removed) => {
             registry.set_discovered_models(&id, Vec::new());
-            registry.forget_removed_quota(&registry.profiles_with_effective_proxy());
+            let profiles = registry.profiles_with_effective_proxy();
+            evict_stale_provider_runtimes(&state, &registry, &profiles);
+            if let Some(evicted) = state.agy_backends.evict(id.as_str()) {
+                state.pool.evict_provider_sessions(id.as_str(), &*evicted);
+                tokio::spawn(async move {
+                    evicted.shutdown().await;
+                });
+            } else {
+                state
+                    .pool
+                    .evict_provider_sessions(id.as_str(), &*state.backend);
+            }
+            registry.evict_stateful_provider(id.as_str());
+            registry.forget_removed_quota(&profiles);
             state.telemetry.notify_change();
             Json(json!({
                 "ok": true,
@@ -394,4 +468,44 @@ pub(super) fn invalid_provider_id_response() -> Response {
 fn registry_error_response(err: liftgate_provider_registry::ProviderRegistryError) -> Response {
     tracing::warn!(error = ?err, "provider registry update failed");
     GatewayError::from(err).into_openai_response()
+}
+
+fn builtin_agy_revision(
+    registry: &crate::provider_runtime::ProviderRuntimeRegistry,
+) -> Option<String> {
+    let agy_id = liftgate_types::provider::ProviderId::agy();
+    let profile = registry.profile(&agy_id)?;
+    let proxy = registry.effective_proxy_for(&profile);
+    Some(liftgate_provider_registry::launch_revision(
+        &profile,
+        proxy.as_ref(),
+    ))
+}
+
+fn evict_stale_provider_runtimes<B: AcpBackend>(
+    state: &AppState<B>,
+    registry: &crate::provider_runtime::ProviderRuntimeRegistry,
+    profiles: &[(
+        ProviderProfileConfig,
+        Option<liftgate_types::config::ProxyUrl>,
+    )],
+) {
+    let live_revisions: HashMap<String, String> = profiles
+        .iter()
+        .map(|(profile, proxy)| {
+            (
+                profile.id.as_str().to_owned(),
+                liftgate_provider_registry::launch_revision(profile, proxy.as_ref()),
+            )
+        })
+        .collect();
+    for (stale_id, stale_backend) in state.agy_backends.retain_matching(&live_revisions) {
+        state
+            .pool
+            .evict_provider_sessions(&stale_id, &*stale_backend);
+        registry.evict_stateful_provider(&stale_id);
+        tokio::spawn(async move {
+            stale_backend.shutdown().await;
+        });
+    }
 }

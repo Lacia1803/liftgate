@@ -452,6 +452,10 @@ impl AcpBackend for Arc<LiveAcpClient> {
         self.close_session_inner(session_id).await
     }
 
+    async fn shutdown(&self) {
+        LiveAcpClient::shutdown(self).await;
+    }
+
     fn recent_stderr_since(&self, since_unix_ms: u64) -> Vec<String> {
         let active = self.active_gen();
         let guard = match active.inner.stderr_log.lock() {

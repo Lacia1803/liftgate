@@ -8,6 +8,7 @@ pub(crate) fn stateful_child_env(
     profile: &ProviderProfileConfig,
     api_key: Option<&str>,
     proxy: Option<&ProxyUrl>,
+    data_dir: Option<&Path>,
 ) -> Vec<(String, String)> {
     let mut env = Vec::new();
     if let Some(key) = api_key {
@@ -23,6 +24,20 @@ pub(crate) fn stateful_child_env(
             .filter(|s| !s.is_empty())
             .unwrap_or("https://api.openai.com/v1");
         env.push(("OPENAI_BASE_URL".to_owned(), upstream_base.to_owned()));
+    }
+    if let Some(dir) = data_dir {
+        match profile.driver {
+            ProviderDriverKind::CodexAppServer => {
+                env.push(("CODEX_HOME".to_owned(), dir.display().to_string()));
+            }
+            ProviderDriverKind::GrokAcp => {
+                env.push(("XDG_CONFIG_HOME".to_owned(), dir.display().to_string()));
+            }
+            ProviderDriverKind::AgyAcp
+            | ProviderDriverKind::OpenAiResponses
+            | ProviderDriverKind::AnthropicMessages
+            | ProviderDriverKind::GoogleGemini => {}
+        }
     }
     if let Some(p) = proxy {
         env.push(("HTTPS_PROXY".to_owned(), p.as_str().to_owned()));
@@ -557,4 +572,37 @@ pub(super) fn stateful_command(
     }
 
     (program, args)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use liftgate_types::provider::{ProviderDriverKind, ProviderId, ProviderProfileConfig};
+    use std::path::Path;
+
+    #[test]
+    fn stateful_child_env_sets_codex_home_only_for_isolated_instances() {
+        let builtin = ProviderProfileConfig::builtin(
+            ProviderId::try_new("codex-app-server").unwrap(),
+            ProviderDriverKind::CodexAppServer,
+        );
+        let env_builtin = stateful_child_env(&builtin, None, None, None);
+        assert!(
+            !env_builtin.iter().any(|(k, _)| k == "CODEX_HOME"),
+            "built-in codex-app-server without data_dir must not override CODEX_HOME"
+        );
+
+        let isolated = ProviderProfileConfig::builtin(
+            ProviderId::try_new("codex-app-server-2").unwrap(),
+            ProviderDriverKind::CodexAppServer,
+        );
+        let custom_dir = Path::new("/tmp/codex-work");
+        let env_isolated = stateful_child_env(&isolated, None, None, Some(custom_dir));
+        assert!(
+            env_isolated
+                .iter()
+                .any(|(k, v)| k == "CODEX_HOME" && v == &custom_dir.display().to_string()),
+            "isolated codex instance must set CODEX_HOME"
+        );
+    }
 }

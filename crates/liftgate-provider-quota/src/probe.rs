@@ -48,6 +48,9 @@ pub enum ProbeLogin {
     /// An API key, which has no plan quota: the read answers `unsupported` without starting
     /// the CLI (and without the key ever reaching the probe).
     ApiKey,
+    /// Quota probing is not supported for this provider configuration; answers `unsupported`
+    /// without starting the CLI.
+    Unsupported { reason: &'static str },
 }
 
 /// How to launch a provider's CLI for a quota read. Equal probes give equal answers, so the
@@ -131,6 +134,9 @@ pub(crate) async fn read_quota_until<S: QuotaSource + Sync>(
             return Err(QuotaError::Unsupported {
                 reason: "API-key logins have no plan quota",
             });
+        }
+        ProbeLogin::Unsupported { reason } => {
+            return Err(QuotaError::Unsupported { reason });
         }
         ProbeLogin::Cli => {}
     }

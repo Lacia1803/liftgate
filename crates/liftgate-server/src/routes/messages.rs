@@ -161,9 +161,17 @@ pub(super) async fn handle_anthropic_messages<B: AcpBackend>(
         query_hint: extract_search_query_hint(&normalized.messages),
     };
     let msg_id = format!("msg_{}", generate_short_nonce());
+    let agy_backend = if resolved_provider.profile.driver == ProviderDriverKind::AgyAcp {
+        match state.resolve_agy_backend(&resolved_provider.profile).await {
+            Ok(b) => b,
+            Err(err) => return GatewayError::from(err).into_anthropic_response(),
+        }
+    } else {
+        Arc::clone(&state.backend)
+    };
 
     let turn_stream = match execute_provider_aware_turn_with_affinity(
-        Arc::clone(&state.backend),
+        agy_backend,
         Arc::clone(&state.pool),
         &state.telemetry,
         &state.config,

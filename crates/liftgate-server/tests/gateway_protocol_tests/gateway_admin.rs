@@ -13,7 +13,10 @@ async fn serves_embedded_ui_assets_and_enforces_admin_shutdown_token() {
     let (shutdown_handle, shutdown_rx) = AdminShutdownHandle::new(Arc::from("secret-stop-token"));
     let telemetry = Arc::new(TelemetryHub::new());
     let app = build_router(AppState {
-        backend,
+        backend: Arc::clone(&backend),
+        agy_backends: Arc::new(liftgate_server::agy_instances::AgyBackendPool::single(
+            Arc::clone(&backend),
+        )),
         pool: Arc::new(SessionPool::new(limits)),
         telemetry: Arc::clone(&telemetry),
         config: GatewayRuntimeConfig {

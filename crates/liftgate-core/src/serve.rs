@@ -4,9 +4,14 @@ use std::time::Duration;
 
 use liftgate_server::{
     acp_client::{LiveAcpClient, LiveAcpConfig},
+    agy_instances::{AgyBackendFactory, AgyBackendPool, build_agy_extra_args, ensure_instance_dir},
     context_capture::ContextCaptureConfig,
+    error::AcpError,
     job::install_panic_cleanup_hook as install_server_panic_hook,
-    platform::{canonicalize_clean, prepare_isolated_session_cwd, wait_for_shutdown_signal},
+    platform::{
+        canonicalize_clean, prepare_isolated_session_cwd, resolve_agy_binary,
+        wait_for_shutdown_signal,
+    },
     provider_runtime::ProviderRuntimeRegistry,
     routes::{AdminShutdownHandle, AppState, EmbeddedUiAsset, build_router, serve_router},
     session_pool::SessionPool,
@@ -238,10 +243,10 @@ pub async fn run_serve_with_hook(
         "starting liftgate"
     );
 
-    let live_client: Option<Arc<LiveAcpClient>> = match maybe_binary_path {
+    let live_client: Option<Arc<LiveAcpClient>> = match &maybe_binary_path {
         Some(binary_path) => Some(Arc::new(
             LiveAcpClient::spawn_and_init(LiveAcpConfig {
-                binary_path,
+                binary_path: binary_path.clone(),
                 extra_args: Vec::new(),
                 session_cwd,
                 spill_dir: Some(spill_dir.clone()),
@@ -319,8 +324,60 @@ pub async fn run_serve_with_hook(
         }
     };
 
+    let backend: Arc<Option<Arc<LiveAcpClient>>> = Arc::new(live_client.clone());
+    let factory_binary_fallback = maybe_binary_path;
+    let factory_session_cwd = isolated_session_cwd.clone();
+    let factory_spill_dir = spill_dir.clone();
+    let live_factory: AgyBackendFactory<Option<Arc<LiveAcpClient>>> =
+        Arc::new(move |profile, data_dir, proxy| {
+            let fallback_bin = factory_binary_fallback.clone();
+            let session_cwd = factory_session_cwd.clone();
+            let spill_dir = factory_spill_dir.clone();
+            Box::pin(async move {
+                if let Some(ref dir) = data_dir {
+                    ensure_instance_dir(dir).map_err(|source| AcpError::SpawnProcess {
+                        path: dir.clone(),
+                        source,
+                    })?;
+                }
+                let binary_path = profile
+                    .command
+                    .as_ref()
+                    .and_then(|p| resolve_agy_binary(Some(p.clone())))
+                    .or(fallback_bin)
+                    .or_else(|| resolve_agy_binary(None))
+                    .ok_or_else(|| AcpError::SpawnProcess {
+                        path: profile
+                            .command
+                            .clone()
+                            .unwrap_or_else(|| PathBuf::from("agy")),
+                        source: std::io::Error::new(
+                            std::io::ErrorKind::NotFound,
+                            "agy binary not found",
+                        ),
+                    })?;
+                let extra_args = build_agy_extra_args(&profile, data_dir.as_deref());
+                let client = LiveAcpClient::spawn_and_init(LiveAcpConfig {
+                    binary_path,
+                    extra_args,
+                    session_cwd,
+                    spill_dir: Some(spill_dir),
+                    limits,
+                    agy_proxy: proxy,
+                    auto_update_enabled: false,
+                })
+                .await?;
+                Ok(Arc::new(Some(Arc::new(client))))
+            })
+        });
+    let agy_backends = Arc::new(AgyBackendPool::with_factory(
+        Arc::clone(&backend),
+        live_factory,
+    ));
+
     let app_state = AppState {
-        backend: Arc::new(live_client.clone()),
+        backend,
+        agy_backends: Arc::clone(&agy_backends),
         pool: Arc::clone(&pool),
         telemetry: Arc::clone(&telemetry),
         config: GatewayRuntimeConfig {
@@ -359,9 +416,9 @@ pub async fn run_serve_with_hook(
         let _ = shutdown_stop_tx.send_replace(true);
     });
 
-    if let Some(ref reaper_client) = live_client {
+    {
         let reaper_pool = Arc::clone(&pool);
-        let reaper_client = Arc::clone(reaper_client);
+        let reaper_backends = Arc::clone(&agy_backends);
         let reaper_telemetry = Arc::clone(&telemetry);
         let mut reaper_stop_rx = stop_rx.clone();
         bg_tasks.spawn(async move {
@@ -373,10 +430,10 @@ pub async fn run_serve_with_hook(
                     biased;
                     _ = reaper_stop_rx.wait_for(|&stop| stop) => break,
                     _ = ticker.tick() => {
-                        let reaped = reaper_pool.reap_expired_idle_sessions(
+                        let reaped = reaper_pool.reap_expired_idle_sessions_with_pool(
                             liftgate_server::telemetry::unix_timestamp_ms(),
                             liftgate_server::session_pool::DEFAULT_MAX_IDLE_SESSION_AGE_MS,
-                            &reaper_client,
+                            &reaper_backends,
                         );
                         if reaped > 0 {
                             tracing::info!(
@@ -497,6 +554,9 @@ pub async fn run_serve_with_hook(
     tracing::info!("shutting down ACP subprocess tree");
     if let Some(ref client) = live_client {
         client.shutdown().await;
+    }
+    for extra_backend in agy_backends.drain_all() {
+        liftgate_server::acp_client::AcpBackend::shutdown(&*extra_backend).await;
     }
     pool.clear_for_shutdown();
     drop(app_state);

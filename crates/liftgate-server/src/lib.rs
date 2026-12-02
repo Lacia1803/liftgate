@@ -1,6 +1,7 @@
 //! Async ACP process supervisor, bounded session pool, and HTTP gateway server.
 
 pub mod acp_client;
+pub mod agy_instances;
 mod codex_rollover;
 pub mod context_capture;
 pub mod error;

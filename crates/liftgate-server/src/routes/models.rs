@@ -97,7 +97,10 @@ pub(super) async fn handle_list_models<B: AcpBackend>(
         resolved_prov.profile.driver,
         liftgate_types::provider::ProviderDriverKind::AgyAcp
     ) {
-        state.backend.refresh_models_if_empty().await
+        match state.resolve_agy_backend(&resolved_prov.profile).await {
+            Ok(backend) => backend.refresh_models_if_empty().await,
+            Err(err) => return GatewayError::from(err).into_openai_response(),
+        }
     } else {
         Vec::new()
     };
@@ -170,7 +173,10 @@ pub(super) async fn handle_codex_model_catalog<B: AcpBackend>(
         resolved_prov.profile.driver,
         liftgate_types::provider::ProviderDriverKind::AgyAcp
     ) {
-        state.backend.refresh_models_if_empty().await
+        match state.resolve_agy_backend(&resolved_prov.profile).await {
+            Ok(backend) => backend.refresh_models_if_empty().await,
+            Err(err) => return GatewayError::from(err).into_openai_response(),
+        }
     } else {
         Vec::new()
     };
@@ -240,7 +246,10 @@ async fn handle_get_model_for_uri<B: AcpBackend>(
         resolved_prov.profile.driver,
         liftgate_types::provider::ProviderDriverKind::AgyAcp
     ) {
-        state.backend.refresh_models_if_empty().await
+        match state.resolve_agy_backend(&resolved_prov.profile).await {
+            Ok(backend) => backend.refresh_models_if_empty().await,
+            Err(err) => return GatewayError::from(err).into_openai_response(),
+        }
     } else {
         Vec::new()
     };

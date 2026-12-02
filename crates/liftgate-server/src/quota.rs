@@ -2,7 +2,7 @@
 //! official CLI ([`liftgate_provider_quota`]) with the same program, arguments, environment and proxy
 //! a turn child of that provider gets.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use liftgate_provider_quota::{
@@ -57,9 +57,15 @@ pub async fn read_quota_report(
             continue;
         };
         let revision = launch_revision(&profile, proxy.as_ref());
-        let probe = build_probe(driver, &profile, proxy.as_ref(), &ctx, |k| {
-            std::env::var(k).ok()
-        });
+        let data_dir = registry.resolved_data_dir(&profile);
+        let probe = build_probe(
+            driver,
+            &profile,
+            data_dir.as_deref(),
+            proxy.as_ref(),
+            &ctx,
+            |k| std::env::var(k).ok(),
+        );
         // The deadline covers the time queued behind another read and finding the program.
         let deadline = Instant::now() + ctx.limits.timeout;
         let read =
@@ -157,6 +163,7 @@ fn resolve_program(
 fn build_probe(
     driver: QuotaDriver,
     profile: &ProviderProfileConfig,
+    data_dir: Option<&Path>,
     proxy: Option<&ProxyUrl>,
     ctx: &QuotaContext,
     env: impl Fn(&str) -> Option<String>,
@@ -186,12 +193,20 @@ fn build_probe(
         }
         // The turn child's environment minus the key: an API-key login answers `unsupported`
         // before anything starts.
-        QuotaDriver::Codex(_) | QuotaDriver::Grok(_) => {
-            (stateful_child_env(profile, None, proxy), Vec::new())
+        QuotaDriver::Codex(_) | QuotaDriver::Grok(_) => (
+            stateful_child_env(profile, None, proxy, data_dir),
+            Vec::new(),
+        ),
+    };
+    let login = if matches!(driver, QuotaDriver::Agy(_)) && data_dir.is_some() {
+        ProbeLogin::Unsupported {
+            reason: "isolated agy instances do not support /usage quota probing yet",
         }
+    } else {
+        probe_login(driver, profile, env)
     };
     QuotaProbe {
-        login: probe_login(driver, profile, env),
+        login,
         program,
         args,
         cwd: ctx.cwd.clone(),
@@ -231,7 +246,7 @@ mod tests {
     fn agy_uses_the_gateway_binary_and_usage_args_and_strips_client_keys() {
         let mut agy = profile("agy", ProviderDriverKind::AgyAcp);
         agy.command_args = vec!["acp".to_owned()];
-        let probe = build_probe(QuotaDriver::Agy(AgyUsage), &agy, None, &ctx(), no_env);
+        let probe = build_probe(QuotaDriver::Agy(AgyUsage), &agy, None, None, &ctx(), no_env);
         assert_eq!(probe.program, PathBuf::from("/opt/agy"));
         assert_eq!(probe.args, ["-p", "/usage", "--output-format", "json"]);
         assert!(probe.env_remove.iter().any(|k| k == "OPENAI_API_KEY"));
@@ -252,6 +267,7 @@ mod tests {
         let probe = build_probe(
             QuotaDriver::Agy(AgyUsage),
             &agy,
+            None,
             profile_proxy.as_ref(),
             &live,
             no_env,
@@ -266,6 +282,7 @@ mod tests {
         let probe = build_probe(
             QuotaDriver::Agy(AgyUsage),
             &agy,
+            None,
             profile_proxy.as_ref(),
             &ctx(),
             no_env,
@@ -278,6 +295,7 @@ mod tests {
         let probe = build_probe(
             QuotaDriver::Agy(AgyUsage),
             &agy,
+            None,
             profile_proxy.as_ref(),
             &none,
             no_env,
@@ -295,6 +313,7 @@ mod tests {
         let probe = build_probe(
             QuotaDriver::Codex(CodexRateLimits),
             &codex,
+            None,
             proxy.as_ref(),
             &ctx(),
             no_env,
@@ -329,5 +348,59 @@ mod tests {
         // Codex reads no key variable on its own, so the same env leaves it on its login.
         let codex_cli = profile("codex-app-server", ProviderDriverKind::CodexAppServer);
         assert_eq!(probe_login(codex, &codex_cli, xai), ProbeLogin::Cli);
+    }
+
+    #[test]
+    fn isolated_agy_returns_unsupported_and_stateful_sets_home_env() {
+        let agy2 = profile("agy-2", ProviderDriverKind::AgyAcp);
+        let agy_dir = PathBuf::from("/tmp/agy-2");
+        let agy_probe = build_probe(
+            QuotaDriver::Agy(AgyUsage),
+            &agy2,
+            Some(&agy_dir),
+            None,
+            &ctx(),
+            no_env,
+        );
+        assert_eq!(
+            agy_probe.login,
+            ProbeLogin::Unsupported {
+                reason: "isolated agy instances do not support /usage quota probing yet"
+            }
+        );
+
+        let codex2 = profile("codex-app-server-2", ProviderDriverKind::CodexAppServer);
+        let codex_dir = PathBuf::from("/tmp/codex-2");
+        let codex_probe = build_probe(
+            QuotaDriver::Codex(CodexRateLimits),
+            &codex2,
+            Some(&codex_dir),
+            None,
+            &ctx(),
+            no_env,
+        );
+        assert!(
+            codex_probe
+                .env
+                .iter()
+                .any(|(k, v)| k == "CODEX_HOME" && v == "/tmp/codex-2")
+        );
+
+        let grok2 = profile("grok-acp-2", ProviderDriverKind::GrokAcp);
+        let grok_dir = PathBuf::from("/tmp/grok-2");
+        let grok_probe = build_probe(
+            QuotaDriver::Grok(GrokBilling),
+            &grok2,
+            Some(&grok_dir),
+            None,
+            &ctx(),
+            no_env,
+        );
+        assert!(
+            grok_probe
+                .env
+                .iter()
+                .any(|(k, v)| k == "XDG_CONFIG_HOME" && v == "/tmp/grok-2")
+        );
     }
 }

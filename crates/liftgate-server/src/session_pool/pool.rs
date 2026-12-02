@@ -65,26 +65,32 @@ impl SessionPool {
         (guard.retained_idle_bytes, guard.retained_response_bytes)
     }
 
-    /// Atomically checks out a suspended MCP session matching `previous_response_id`.
+    /// Atomically checks out a suspended MCP session matching `previous_response_id` for `provider_id`.
     #[must_use]
     pub fn checkout_suspended_by_response_id<B: AcpBackend>(
         self: &Arc<Self>,
+        provider_id: &str,
         response_id: &str,
         backend: Arc<B>,
     ) -> Option<SuspendedCheckoutGuard<B>> {
         self.checkout_suspended_where(backend, |e| {
-            !e.accumulated_messages.is_empty() && e.last_response_id.as_deref() == Some(response_id)
+            e.provider_id == provider_id
+                && !e.accumulated_messages.is_empty()
+                && e.last_response_id.as_deref() == Some(response_id)
         })
     }
 
-    /// Atomically checks out a suspended MCP session whose `post_turn_hash` matches `hash`.
+    /// Atomically checks out a suspended MCP session whose `post_turn_hash` matches `hash` for `provider_id`.
     #[must_use]
     pub fn checkout_suspended_by_post_hash<B: AcpBackend>(
         self: &Arc<Self>,
+        provider_id: &str,
         hash: &ConversationHash,
         backend: Arc<B>,
     ) -> Option<SuspendedCheckoutGuard<B>> {
-        self.checkout_suspended_where(backend, |e| &e.post_turn_hash == hash)
+        self.checkout_suspended_where(backend, |e| {
+            e.provider_id == provider_id && &e.post_turn_hash == hash
+        })
     }
 
     /// Atomically checks out a suspended MCP session whose `pre_step_hash` matches `hash`
@@ -92,10 +98,13 @@ impl SessionPool {
     #[must_use]
     pub fn checkout_suspended_by_pre_hash<B: AcpBackend>(
         self: &Arc<Self>,
+        provider_id: &str,
         hash: &ConversationHash,
         backend: Arc<B>,
     ) -> Option<SuspendedCheckoutGuard<B>> {
-        self.checkout_suspended_where(backend, |e| &e.pre_step_hash == hash)
+        self.checkout_suspended_where(backend, |e| {
+            e.provider_id == provider_id && &e.pre_step_hash == hash
+        })
     }
 
     /// Atomically checks out a suspended MCP session whose `alt_pre_user_hash` matches `hash`
@@ -103,21 +112,26 @@ impl SessionPool {
     #[must_use]
     pub fn checkout_suspended_by_alt_pre_user_hash<B: AcpBackend>(
         self: &Arc<Self>,
+        provider_id: &str,
         hash: &ConversationHash,
         backend: Arc<B>,
     ) -> Option<SuspendedCheckoutGuard<B>> {
-        self.checkout_suspended_where(backend, |e| e.alt_pre_user_hash.as_ref() == Some(hash))
+        self.checkout_suspended_where(backend, |e| {
+            e.provider_id == provider_id && e.alt_pre_user_hash.as_ref() == Some(hash)
+        })
     }
 
     /// Atomically checks out a suspended MCP session matching a pure dialogue hash (`/compact`).
     #[must_use]
     pub fn checkout_suspended_by_dialogue_hash<B: AcpBackend>(
         self: &Arc<Self>,
+        provider_id: &str,
         hash: &ConversationHash,
         backend: Arc<B>,
     ) -> Option<SuspendedCheckoutGuard<B>> {
         self.checkout_suspended_where(backend, |e| {
-            &e.post_turn_dialogue_hash == hash || &e.pre_step_dialogue_hash == hash
+            e.provider_id == provider_id
+                && (&e.post_turn_dialogue_hash == hash || &e.pre_step_dialogue_hash == hash)
         })
     }
 
@@ -184,6 +198,7 @@ impl SessionPool {
     #[must_use]
     pub fn checkout_by_response_id<B: AcpBackend>(
         self: &Arc<Self>,
+        provider_id: &str,
         response_id: &str,
         backend: Arc<B>,
     ) -> Option<IdleCheckoutGuard<B>> {
@@ -192,7 +207,9 @@ impl SessionPool {
             Err(poisoned) => poisoned.into_inner(),
         };
         let pos = guard.idle_sessions.iter().rposition(|e| {
-            !e.accumulated_messages.is_empty() && e.last_response_id.as_deref() == Some(response_id)
+            e.provider_id == provider_id
+                && !e.accumulated_messages.is_empty()
+                && e.last_response_id.as_deref() == Some(response_id)
         })?;
         guard.total_sessions_reused += 1;
         guard.last_activity_unix_ms = unix_timestamp_ms();
@@ -209,6 +226,7 @@ impl SessionPool {
     #[must_use]
     pub fn checkout_by_hash<B: AcpBackend>(
         self: &Arc<Self>,
+        provider_id: &str,
         hash: &ConversationHash,
         backend: Arc<B>,
     ) -> Option<IdleCheckoutGuard<B>> {
@@ -219,7 +237,7 @@ impl SessionPool {
         let pos = guard
             .idle_sessions
             .iter()
-            .rposition(|e| &e.post_turn_hash == hash)?;
+            .rposition(|e| e.provider_id == provider_id && &e.post_turn_hash == hash)?;
         guard.total_sessions_reused += 1;
         guard.last_activity_unix_ms = unix_timestamp_ms();
         let entry = guard.idle_sessions.remove(pos)?;
@@ -236,6 +254,7 @@ impl SessionPool {
     #[must_use]
     pub fn checkout_by_alt_hash<B: AcpBackend>(
         self: &Arc<Self>,
+        provider_id: &str,
         hash: &ConversationHash,
         backend: Arc<B>,
     ) -> Option<IdleCheckoutGuard<B>> {
@@ -243,10 +262,9 @@ impl SessionPool {
             Ok(g) => g,
             Err(poisoned) => poisoned.into_inner(),
         };
-        let pos = guard
-            .idle_sessions
-            .iter()
-            .rposition(|e| e.alt_post_turn_hash.as_ref() == Some(hash))?;
+        let pos = guard.idle_sessions.iter().rposition(|e| {
+            e.provider_id == provider_id && e.alt_post_turn_hash.as_ref() == Some(hash)
+        })?;
         guard.total_sessions_reused += 1;
         guard.last_activity_unix_ms = unix_timestamp_ms();
         let entry = guard.idle_sessions.remove(pos)?;
@@ -347,6 +365,7 @@ impl SessionPool {
     #[must_use]
     pub fn checkout_by_dialogue_hash<B: AcpBackend>(
         self: &Arc<Self>,
+        provider_id: &str,
         hash: &ConversationHash,
         backend: Arc<B>,
     ) -> Option<IdleCheckoutGuard<B>> {
@@ -357,7 +376,7 @@ impl SessionPool {
         let pos = guard
             .idle_sessions
             .iter()
-            .rposition(|e| &e.post_turn_dialogue_hash == hash)?;
+            .rposition(|e| e.provider_id == provider_id && &e.post_turn_dialogue_hash == hash)?;
         guard.total_sessions_reused += 1;
         guard.last_activity_unix_ms = unix_timestamp_ms();
         let entry = guard.idle_sessions.remove(pos)?;
@@ -489,6 +508,79 @@ impl SessionPool {
         }
     }
 
+    /// Returns the `provider_id` owning `session_id` across active, suspended, and idle sessions.
+    #[must_use]
+    pub fn session_provider_id(&self, session_id: &str) -> Option<String> {
+        let guard = match self.inner.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if let Some(meta) = guard.active_leases.get(session_id) {
+            return Some(meta.provider_id.clone());
+        }
+        if let Some(susp) = guard
+            .suspended_sessions
+            .iter()
+            .find(|e| e.session_id.as_str() == session_id)
+        {
+            return Some(susp.provider_id.clone());
+        }
+        guard
+            .idle_sessions
+            .iter()
+            .find(|e| e.session_id.as_str() == session_id)
+            .map(|e| e.provider_id.clone())
+    }
+
+    /// Evicts all idle and suspended sessions owned by `provider_id` and aborts them on `backend`.
+    pub fn evict_provider_sessions<B: AcpBackend>(&self, provider_id: &str, backend: &B) -> usize {
+        let evicted_sids = {
+            let mut guard = match self.inner.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            guard.purge_closed_suspended();
+            let mut evicted = Vec::new();
+            let mut kept_idle = VecDeque::with_capacity(guard.idle_sessions.len());
+            while let Some(entry) = guard.idle_sessions.pop_front() {
+                if entry.provider_id == provider_id {
+                    guard.retained_idle_bytes = guard
+                        .retained_idle_bytes
+                        .saturating_sub(entry.retained_bytes);
+                    guard.total_sessions_closed_or_evicted += 1;
+                    evicted.push(entry.session_id);
+                } else {
+                    kept_idle.push_back(entry);
+                }
+            }
+            guard.idle_sessions = kept_idle;
+
+            let mut kept_susp = VecDeque::with_capacity(guard.suspended_sessions.len());
+            while let Some(entry) = guard.suspended_sessions.pop_front() {
+                if entry.provider_id == provider_id {
+                    guard.retained_idle_bytes = guard
+                        .retained_idle_bytes
+                        .saturating_sub(entry.retained_bytes);
+                    guard.total_sessions_closed_or_evicted += 1;
+                    evicted.push(entry.session_id);
+                } else {
+                    kept_susp.push_back(entry);
+                }
+            }
+            guard.suspended_sessions = kept_susp;
+            evicted
+        };
+
+        let count = evicted_sids.len();
+        if count > 0 {
+            self.bump_lifecycle_seq();
+        }
+        for sid in evicted_sids {
+            backend.abort_session_nonblocking(&sid);
+        }
+        count
+    }
+
     /// Stores a completed OpenAI `ResponseObject` for `GET /v1/responses/{id}` inspection.
     pub fn store_response(&self, response: ResponseObject) {
         if !response.store {
@@ -543,18 +635,15 @@ impl SessionPool {
             .map(|entry| entry.raw_json.clone())
     }
 
-    /// Closes and evicts idle or suspended sessions whose `last_active_unix_ms` is at least
-    /// `max_idle_age_ms` behind `now_unix_ms`, returning the number of reaped sessions.
-    pub fn reap_expired_idle_sessions<B: AcpBackend>(
+    fn take_expired_idle_sessions(
         &self,
         now_unix_ms: u64,
         max_idle_age_ms: u64,
-        backend: &B,
-    ) -> usize {
+    ) -> Vec<(String, SessionId)> {
         if max_idle_age_ms == 0 {
-            return 0;
+            return Vec::new();
         }
-        let expired_sids = {
+        let expired = {
             let mut guard = match self.inner.lock() {
                 Ok(g) => g,
                 Err(poisoned) => poisoned.into_inner(),
@@ -568,7 +657,7 @@ impl SessionPool {
                         .retained_idle_bytes
                         .saturating_sub(entry.retained_bytes);
                     guard.total_sessions_closed_or_evicted += 1;
-                    reaped.push(entry.session_id);
+                    reaped.push((entry.provider_id, entry.session_id));
                 } else {
                     kept_idle.push_back(entry);
                 }
@@ -582,7 +671,7 @@ impl SessionPool {
                         .retained_idle_bytes
                         .saturating_sub(entry.retained_bytes);
                     guard.total_sessions_closed_or_evicted += 1;
-                    reaped.push(entry.session_id);
+                    reaped.push((entry.provider_id, entry.session_id));
                 } else {
                     kept_susp.push_back(entry);
                 }
@@ -591,11 +680,42 @@ impl SessionPool {
             reaped
         };
 
-        let count = expired_sids.len();
-        if count > 0 {
+        if !expired.is_empty() {
             self.bump_lifecycle_seq();
         }
-        for sid in expired_sids {
+        expired
+    }
+
+    /// Closes and evicts idle or suspended sessions whose `last_active_unix_ms` is at least
+    /// `max_idle_age_ms` behind `now_unix_ms`, returning the number of reaped sessions.
+    pub fn reap_expired_idle_sessions<B: AcpBackend>(
+        &self,
+        now_unix_ms: u64,
+        max_idle_age_ms: u64,
+        backend: &B,
+    ) -> usize {
+        let expired = self.take_expired_idle_sessions(now_unix_ms, max_idle_age_ms);
+        let count = expired.len();
+        for (_, sid) in expired {
+            backend.abort_session_nonblocking(&sid);
+        }
+        count
+    }
+
+    /// Closes and evicts expired idle or suspended sessions, routing each abort to the
+    /// owning provider instance's cached backend in `backends` (falling back to the default backend).
+    pub fn reap_expired_idle_sessions_with_pool<B: AcpBackend>(
+        &self,
+        now_unix_ms: u64,
+        max_idle_age_ms: u64,
+        backends: &crate::agy_instances::AgyBackendPool<B>,
+    ) -> usize {
+        let expired = self.take_expired_idle_sessions(now_unix_ms, max_idle_age_ms);
+        let count = expired.len();
+        for (provider_id, sid) in expired {
+            let backend = backends
+                .cached_backend(&provider_id)
+                .unwrap_or_else(|| Arc::clone(backends.default_backend()));
             backend.abort_session_nonblocking(&sid);
         }
         count

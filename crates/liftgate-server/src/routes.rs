@@ -47,6 +47,7 @@ use tokio_stream::wrappers::ReceiverStream;
 
 use crate::{
     acp_client::AcpBackend,
+    agy_instances::AgyBackendPool,
     codex_rollover::CodexRollover,
     context_capture::{ContextCaptureIoError, ContextCaptureUpdate},
     error::{AcpError, GatewayError, RequestBodyError},
@@ -110,6 +111,7 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 /// Shared application state parameterized statically over `B: AcpBackend`.
 pub struct AppState<B: AcpBackend> {
     pub backend: Arc<B>,
+    pub agy_backends: Arc<AgyBackendPool<B>>,
     pub pool: Arc<SessionPool>,
     pub telemetry: Arc<TelemetryHub>,
     pub config: GatewayRuntimeConfig,
@@ -118,10 +120,30 @@ pub struct AppState<B: AcpBackend> {
     pub admin_shutdown: Option<AdminShutdownHandle>,
 }
 
+impl<B: AcpBackend> AppState<B> {
+    /// Resolves the `agy acp` backend for `profile`, spawning an isolated instance when needed.
+    pub async fn resolve_agy_backend(
+        &self,
+        profile: &ProviderProfileConfig,
+    ) -> Result<Arc<B>, AcpError> {
+        let registry = self.telemetry.provider_registry();
+        let data_dir = registry.resolved_data_dir(profile);
+        let proxy = registry
+            .profiles_with_effective_proxy()
+            .into_iter()
+            .find(|(p, _)| p.id == profile.id)
+            .and_then(|(_, proxy)| proxy);
+        self.agy_backends
+            .resolve(profile, data_dir.as_deref(), proxy.as_ref())
+            .await
+    }
+}
+
 impl<B: AcpBackend> Clone for AppState<B> {
     fn clone(&self) -> Self {
         Self {
             backend: Arc::clone(&self.backend),
+            agy_backends: Arc::clone(&self.agy_backends),
             pool: Arc::clone(&self.pool),
             telemetry: Arc::clone(&self.telemetry),
             config: self.config.clone(),

@@ -124,6 +124,11 @@ pub trait AcpBackend: Send + Sync + 'static {
         session_id: &SessionId,
     ) -> impl Future<Output = Result<(), AcpError>> + Send;
 
+    /// Gracefully shuts down any background tasks and child subprocesses owned by this backend.
+    fn shutdown(&self) -> impl Future<Output = ()> + Send {
+        async {}
+    }
+
     /// Returns recent `agy acp` stderr lines emitted at or after `since_unix_ms`.
     fn recent_stderr_since(&self, _since_unix_ms: u64) -> Vec<String> {
         Vec::new()
@@ -299,6 +304,15 @@ impl<T: AcpBackend> AcpBackend for Option<T> {
             match fut {
                 Some(f) => f.await,
                 None => Ok(()),
+            }
+        }
+    }
+
+    fn shutdown(&self) -> impl Future<Output = ()> + Send {
+        let fut = self.as_ref().map(AcpBackend::shutdown);
+        async move {
+            if let Some(f) = fut {
+                f.await;
             }
         }
     }

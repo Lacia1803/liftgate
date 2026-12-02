@@ -876,7 +876,10 @@ fn test_state(
     let spill_dir = std::env::temp_dir().join("liftgate-protocol-test-spills");
 
     AppState {
-        backend,
+        backend: Arc::clone(&backend),
+        agy_backends: Arc::new(liftgate_server::agy_instances::AgyBackendPool::single(
+            Arc::clone(&backend),
+        )),
         pool: Arc::new(SessionPool::new(limits)),
         telemetry: Arc::new(TelemetryHub::new()),
         config: GatewayRuntimeConfig {

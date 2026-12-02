@@ -251,6 +251,30 @@ impl StatefulSessionPool {
         }
         guard.entries.push_back(session);
     }
+
+    /// Evicts all pooled sessions belonging to `provider_id`, returning the number removed.
+    pub fn evict_provider(&self, provider_id: &str) -> usize {
+        let mut guard = match self.inner.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        let before = guard.entries.len();
+        guard
+            .entries
+            .retain(|entry| entry.provider_id != provider_id);
+        before.saturating_sub(guard.entries.len())
+    }
+
+    /// Evicts all pooled sessions across every provider, returning the number removed.
+    pub fn evict_all(&self) -> usize {
+        let mut guard = match self.inner.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        let count = guard.entries.len();
+        guard.entries.clear();
+        count
+    }
 }
 
 fn matches_suspended_entry(
