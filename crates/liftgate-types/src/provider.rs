@@ -7,10 +7,10 @@
 //!   such as OpenAI Responses (`/v1/responses`), Anthropic Messages (`/v1/messages`), and
 //!   Google Gemini (`streamGenerateContent`), as well as compatible custom endpoints.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::num::NonZeroUsize;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -431,6 +431,70 @@ impl ProviderDriverKind {
     #[must_use]
     pub const fn default_title_model(self) -> &'static str {
         self.default_fast_model()
+    }
+
+    #[must_use]
+    pub const fn default_instance_id_prefix(self) -> &'static str {
+        match self {
+            Self::AgyAcp => ProviderId::AGY,
+            Self::OpenAiResponses => ProviderId::OPENAI,
+            Self::AnthropicMessages => ProviderId::ANTHROPIC,
+            Self::GoogleGemini => ProviderId::GEMINI,
+            Self::CodexAppServer => ProviderId::CODEX_APP_SERVER,
+            Self::GrokAcp => ProviderId::GROK_ACP,
+        }
+    }
+
+    #[must_use]
+    pub const fn uses_isolated_state_dir(self) -> bool {
+        matches!(self, Self::AgyAcp | Self::CodexAppServer | Self::GrokAcp)
+    }
+
+    #[must_use]
+    pub fn next_default_instance_id<'a>(
+        self,
+        existing_ids: impl IntoIterator<Item = &'a str>,
+    ) -> ProviderId {
+        let taken: HashSet<String> = existing_ids
+            .into_iter()
+            .map(|id| id.trim().to_ascii_lowercase())
+            .collect();
+        let base = self.default_instance_id_prefix();
+        if !taken.contains(base)
+            && let Ok(id) = ProviderId::try_new(base)
+        {
+            return id;
+        }
+        let mut n = 2u32;
+        loop {
+            let candidate = format!("{base}-{n}");
+            if !taken.contains(&candidate)
+                && let Ok(id) = ProviderId::try_new(&candidate)
+            {
+                return id;
+            }
+            let Some(next) = n.checked_add(1) else {
+                return ProviderId(Arc::from(base));
+            };
+            n = next;
+        }
+    }
+
+    #[must_use]
+    pub fn default_instance_display_name(self, id: &ProviderId) -> String {
+        let base = self.default_instance_id_prefix();
+        if id.as_str() == base {
+            return self.display_name().to_owned();
+        }
+        if let Some(n) = id
+            .as_str()
+            .strip_prefix(base)
+            .and_then(|s| s.strip_prefix('-'))
+            .and_then(|n| n.parse::<u32>().ok())
+        {
+            return format!("{} #{n}", self.display_name());
+        }
+        format!("{} ({})", self.display_name(), id.as_str())
     }
 }
 

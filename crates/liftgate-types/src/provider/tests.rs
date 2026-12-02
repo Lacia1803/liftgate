@@ -417,3 +417,93 @@ fn effective_models_places_configured_default_model_first() {
     assert_eq!(oai_models[0].id, "gpt-5-mini");
     assert!(oai_models.iter().any(|m| m.id == "gpt-5.4"));
 }
+
+#[test]
+fn next_default_instance_id_generates_sequential_slugs_for_all_drivers() {
+    for driver in ProviderDriverKind::ALL {
+        let base = driver.default_instance_id_prefix();
+        assert_eq!(
+            driver.next_default_instance_id(std::iter::empty()).as_str(),
+            base
+        );
+
+        let upper_base = base.to_ascii_uppercase();
+        assert_eq!(
+            driver
+                .next_default_instance_id([upper_base.as_str()])
+                .as_str(),
+            format!("{base}-2")
+        );
+
+        let taken_two = format!("{base}-2");
+        let taken_four = format!("{base}-4");
+        assert_eq!(
+            driver
+                .next_default_instance_id([base, taken_two.as_str(), taken_four.as_str()])
+                .as_str(),
+            format!("{base}-3")
+        );
+    }
+}
+
+#[test]
+fn default_instance_display_name_formats_base_numbered_and_custom_ids() {
+    let driver = ProviderDriverKind::CodexAppServer;
+    let base_id = ProviderId::codex_app_server();
+    assert_eq!(
+        driver.default_instance_display_name(&base_id),
+        driver.display_name()
+    );
+
+    let second_id = ProviderId::try_new("codex-app-server-2").unwrap();
+    assert_eq!(
+        driver.default_instance_display_name(&second_id),
+        format!("{} #2", driver.display_name())
+    );
+
+    let custom_id = ProviderId::try_new("work-codex").unwrap();
+    assert_eq!(
+        driver.default_instance_display_name(&custom_id),
+        format!("{} (work-codex)", driver.display_name())
+    );
+}
+
+#[test]
+fn backward_compatible_deserialization_without_multi_instance_fields() {
+    let legacy_providers_json = r#"{
+        "active_provider": "agy",
+        "providers": [
+            {
+                "id": "agy",
+                "driver": "agy_acp",
+                "default_model": "gemini-4-carbon-high"
+            }
+        ]
+    }"#;
+    let cfg: ProviderRegistryConfig = serde_json::from_str(legacy_providers_json).unwrap();
+    let agy = cfg.get(&ProviderId::agy()).unwrap();
+    assert_eq!(agy.data_dir, None);
+    assert!(agy.is_builtin_default());
+    assert!(!agy.uses_default_isolated_dir());
+    assert_eq!(agy.explicit_data_dir(), None);
+
+    let legacy_summary_json = r#"{
+        "id": "agy",
+        "display_name": "Google Antigravity (agy acp)",
+        "driver": "agy_acp",
+        "family": "stateful_session",
+        "wire_protocol": "acp_session",
+        "tool_wire_mode": "acp_loopback_mcp",
+        "enabled": true,
+        "active": true,
+        "auth_configured": true,
+        "auth_source": "cli_login",
+        "default_model": "gemini-4-carbon-high",
+        "spill_enabled": true
+    }"#;
+    let summary: crate::telemetry::ProviderTelemetrySummary =
+        serde_json::from_str(legacy_summary_json).unwrap();
+    assert!(!summary.is_builtin);
+    assert!(!summary.isolated_state);
+    assert_eq!(summary.data_dir, None);
+}

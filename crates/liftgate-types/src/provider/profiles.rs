@@ -13,6 +13,8 @@ pub struct ProviderProfileConfig {
     pub endpoint: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_dir: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub command_args: Vec<String>,
     #[serde(default)]
@@ -55,6 +57,7 @@ impl ProviderProfileConfig {
             enabled: true,
             endpoint: driver.default_endpoint().map(str::to_owned),
             command: None,
+            data_dir: None,
             command_args: Vec::new(),
             auth,
             proxy: None,
@@ -66,6 +69,23 @@ impl ProviderProfileConfig {
             custom_models: Vec::new(),
             extra: BTreeMap::new(),
         }
+    }
+
+    #[must_use]
+    pub fn is_builtin_default(&self) -> bool {
+        self.id.as_str() == self.driver.default_instance_id_prefix()
+    }
+
+    #[must_use]
+    pub fn uses_default_isolated_dir(&self) -> bool {
+        self.driver.uses_isolated_state_dir() && !self.is_builtin_default()
+    }
+
+    #[must_use]
+    pub fn explicit_data_dir(&self) -> Option<&Path> {
+        self.data_dir
+            .as_deref()
+            .filter(|p| !p.as_os_str().is_empty())
     }
 
     #[must_use]
