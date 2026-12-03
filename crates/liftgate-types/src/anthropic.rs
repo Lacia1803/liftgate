@@ -144,11 +144,7 @@ fn sanitize_system_segment_with_options(raw: &str, strip_billing: bool) -> Optio
 fn strip_claude_banner(segment: String) -> Option<String> {
     let trimmed = segment.trim();
     let norm = trimmed.trim_end_matches('.');
-    if norm.eq_ignore_ascii_case("You are a Claude agent, built on Anthropic's Claude Agent SDK")
-        || norm.eq_ignore_ascii_case("You are Claude Code, Anthropic's official CLI for Claude")
-        || norm.eq_ignore_ascii_case("The assistant is Claude, created by Anthropic")
-        || norm.eq_ignore_ascii_case("You are Claude, created by Anthropic")
-    {
+    if crate::harness_prompt::is_claude_persona_banner(norm) {
         return None;
     }
     for prefix in [

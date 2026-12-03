@@ -302,9 +302,17 @@ fn distills_version_changed_builtin_prompts_while_preserving_env_and_custom_rule
 fn preserves_short_specialized_subagent_role_prompts() {
     let subagent_role =
         "You are a Rust security auditor focusing on unsafe FFI boundaries and integer overflows.";
-    let distilled = distill_harness_base_prompt(DetectedHarness::ClaudeCode, subagent_role);
+    let distilled = distill_anthropic_system_prompt(
+        DetectedHarness::ClaudeCode,
+        &[
+            "You are Claude Code, Anthropic's official CLI for Claude, running within the Claude Agent SDK.".to_owned(),
+            subagent_role.to_owned(),
+        ],
+    )
+    .expect("distilled subagent");
     assert!(distilled.contains(CLAUDE_CODE_DISTILLED_PROMPT));
     assert!(distilled.contains(subagent_role));
+    assert!(!distilled.contains("running within the Claude Agent SDK"));
 
     // Trailing `--append-system-prompt` or short primary prompts starting with `"You are Claude Code..."`
     // that carry custom rules must NEVER be discarded as boilerplate banners.
@@ -756,4 +764,80 @@ fn dsh_ptc_fenced_sdk_and_pi_nested_skills_compact_cleanly() {
             },
         }];
     assert_eq!(detect_harness_by_tools(&generic_py_run_code), None);
+}
+
+#[test]
+fn claude_desktop_6x_sdk_banner_and_code_tab_prompt_distill_cleanly() {
+    let sdk_banner =
+        "You are Claude Code, Anthropic's official CLI for Claude, running within the Claude Agent SDK."
+            .to_owned();
+    let claude_code_base = format!(
+        "You are an agent working with the user toward their goals.\n\n# Harness\n{}\n\n\
+         # Memory\nYou have a persistent file-based memory at `/Users/dev/.claude/projects/-Users-dev-app/memory/`. This directory already exists — write to it directly with the Write tool.\n\n\
+         Instructions from: /Users/dev/app/CLAUDE.md\nNote: persistent file-based memory at `/ignored/from/user/doc/`.",
+        "- Built-in harness guideline line.\n".repeat(80),
+    );
+    let code_tab_segment = format!(
+        "You are running inside the Claude desktop app (Code tab).\n\n\
+         When referencing files in your responses, format them as markdown links so the user can click to open them. Examples: [foo.ts](src/utils/foo.ts).\n\n\
+         ## Starting other sessions\n\n\
+         Work that should not happen here goes to its own session — `mcp__ccd_session__start_session`, or `mcp__ccd_session__hand_off_to_session` for long continuations. {}\n\n\
+         Follow-up paragraph on `hand_off_to_session` context transfer.\n\n\
+         # Task list and wrap-up (this app)\n\
+         The user follows your progress on a task list the app shows under your latest message. `mcp__ccd_turn__update_plan` is that list and `mcp__ccd_turn__wrap_up` ends tasks. {}\n\n\
+         ### Wrap-up\n\nCall `mcp__ccd_turn__wrap_up` instead of TaskCreate/TaskUpdate.\n\n\
+         Custom desktop directive: keep diffs under 200 lines.\n\n\
+         <preview_tools>\nUse preview_* tools for verifying dev servers.\n\nKeep ports ephemeral.\n</preview_tools>",
+        "Long session-splitting essay sentence. ".repeat(120),
+        "Long task-list and wrap-up guidance sentence. ".repeat(80),
+    );
+
+    let raw_len = sdk_banner.len() + claude_code_base.len() + code_tab_segment.len();
+    for segments in [
+        vec![
+            sdk_banner.clone(),
+            claude_code_base.clone(),
+            code_tab_segment.clone(),
+        ],
+        vec![
+            sdk_banner,
+            format!("{claude_code_base}\n\n{code_tab_segment}"),
+        ],
+    ] {
+        let distilled = distill_anthropic_system_prompt(DetectedHarness::ClaudeCode, &segments)
+            .expect("distill");
+        assert!(distilled.starts_with(CLAUDE_CODE_DISTILLED_PROMPT));
+        assert!(distilled.len() * 5 < raw_len);
+        for forbidden in [
+            "running within the Claude Agent SDK",
+            "Built-in harness guideline line.",
+            "Long session-splitting essay sentence.",
+            "Follow-up paragraph on `hand_off_to_session`",
+            "Long task-list and wrap-up guidance sentence.",
+            "### Wrap-up",
+            "mcp__ccd_view__show_pane",
+            "Persistent project memory directory: `/ignored/from/user/doc/`.",
+        ] {
+            assert!(!distilled.contains(forbidden), "unexpected `{forbidden}`");
+        }
+        for expected in [
+            "Persistent project memory directory: `/Users/dev/.claude/projects/-Users-dev-app/memory/`.",
+            "Claude Desktop (Code tab) contract:",
+            "mcp__ccd_session__start_session",
+            "mcp__ccd_turn__update_plan",
+            "Custom desktop directive: keep diffs under 200 lines.",
+            "<preview_tools>\nUse preview_* tools for verifying dev servers.\n\nKeep ports ephemeral.\n</preview_tools>",
+            "Instructions from: /Users/dev/app/CLAUDE.md",
+        ] {
+            assert!(distilled.contains(expected), "missing `{expected}`");
+        }
+        assert_eq!(
+            distill_anthropic_system_prompt(
+                DetectedHarness::ClaudeCode,
+                std::slice::from_ref(&distilled)
+            )
+            .as_deref(),
+            Some(distilled.as_str())
+        );
+    }
 }

@@ -320,6 +320,9 @@ pub fn distill_harness_developer_item(harness: DetectedHarness, raw_inner: &str)
 
     let mut processed = compact_auxiliary_developer_tags(trimmed);
     if harness == DetectedHarness::ClaudeCode {
+        if let Some(compacted_code_tab) = compact_claude_desktop_code_tab_segment(&processed) {
+            processed = compacted_code_tab;
+        }
         processed = compact_claude_environment_block(&processed);
     }
     if harness == DetectedHarness::Omp && processed.contains("</project-context>") {
@@ -342,13 +345,20 @@ fn unwrap_developer_instructions(text: &str) -> Option<&str> {
     Some(inner.trim())
 }
 
-fn is_exact_identity_banner(text: &str) -> bool {
-    let normalized = text.trim().trim_end_matches('.');
-    normalized.eq_ignore_ascii_case("You are Claude Code")
-        || normalized.eq_ignore_ascii_case("You are Claude Code, Anthropic's official CLI for Claude")
+pub(crate) fn is_claude_persona_banner(normalized: &str) -> bool {
+    normalized.eq_ignore_ascii_case("You are Claude Code, Anthropic's official CLI for Claude")
+        || normalized.eq_ignore_ascii_case(
+            "You are Claude Code, Anthropic's official CLI for Claude, running within the Claude Agent SDK",
+        )
         || normalized.eq_ignore_ascii_case("You are a Claude agent, built on Anthropic's Claude Agent SDK")
         || normalized.eq_ignore_ascii_case("The assistant is Claude, created by Anthropic")
         || normalized.eq_ignore_ascii_case("You are Claude, created by Anthropic")
+}
+
+fn is_exact_identity_banner(text: &str) -> bool {
+    let normalized = text.trim().trim_end_matches('.');
+    normalized.eq_ignore_ascii_case("You are Claude Code")
+        || is_claude_persona_banner(normalized)
         || normalized.eq_ignore_ascii_case("You are an agent working with the user toward their goals, using your own judgment along the way")
         || normalized.eq_ignore_ascii_case("You are a coding agent assisting the user via their CLI harness")
         || normalized.eq_ignore_ascii_case(
@@ -408,6 +418,8 @@ fn looks_like_standalone_base_prompt(inner: &str) -> bool {
     // `<skills_instructions>` / `<permissions instructions>` / `<project-context>` developer item
     // for a primary `instructions` slot when `instructions` was omitted.
     !inner_trimmed.starts_with("<app-context>")
+        && !inner_trimmed.starts_with("You are running inside the Claude desktop app (Code tab).")
+        && !inner_trimmed.starts_with("# Task list and wrap-up (this app)")
         && !inner_trimmed.starts_with("# Environment\n")
         && !inner_trimmed.starts_with("# Environment\r\n")
         && !inner_trimmed.starts_with("<skills_instructions>")
@@ -458,6 +470,7 @@ fn append_extracted_structured_sections(sections: &mut Vec<String>, raw: &str) {
         ("<system-reminder>", "</system-reminder>"),
         ("<INSTRUCTIONS>", "</INSTRUCTIONS>"),
         ("<permissions instructions>", "</permissions instructions>"),
+        ("<preview_tools>", "</preview_tools>"),
     ] {
         for block in extract_all_tag_blocks(raw, open_tag, close_tag) {
             let trimmed_block = block.trim();
@@ -587,6 +600,53 @@ fn append_extracted_structured_sections(sections: &mut Vec<String>, raw: &str) {
             transform_tag_blocks(&outside_containers, open_tag, close_tag, |_| None);
     }
 
+    let builtin_end = [
+        outside_containers.find("\nInstructions from:"),
+        outside_containers.find("\ngitStatus:"),
+        outside_containers.find(
+            "\nYou are in plan mode. Stay in plan mode until the user approves your plan through exit_plan_mode",
+        ),
+    ]
+    .into_iter()
+    .flatten()
+    .min()
+    .unwrap_or(outside_containers.len());
+    let builtin_prose = outside_containers
+        .get(..builtin_end)
+        .unwrap_or(&outside_containers);
+
+    if let Some(memory_dir) = extract_claude_memory_dir(builtin_prose) {
+        sections.push(memory_dir);
+    }
+    let code_tab_start = if outside_containers
+        .starts_with("You are running inside the Claude desktop app (Code tab).\n")
+    {
+        Some(0)
+    } else {
+        outside_containers
+            .find("\nYou are running inside the Claude desktop app (Code tab).\n")
+            .and_then(|i| i.checked_add(1))
+    };
+    if let Some(code_tab_idx) = code_tab_start
+        && let Some(raw_tail) = outside_containers.get(code_tab_idx..)
+    {
+        let end_idx = [
+            raw_tail.find("\nInstructions from:"),
+            raw_tail.find("\ngitStatus:"),
+            raw_tail.find(
+                "\nYou are in plan mode. Stay in plan mode until the user approves your plan through exit_plan_mode",
+            ),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+        .unwrap_or(raw_tail.len());
+        if let Some(bounded_tail) = raw_tail.get(..end_idx)
+            && let Some(compacted) = compact_claude_desktop_code_tab_segment(bounded_tail)
+        {
+            sections.push(compacted);
+        }
+    }
     if let Some(inst_from) = extract_instructions_from_tail(raw) {
         sections.push(inst_from);
     }

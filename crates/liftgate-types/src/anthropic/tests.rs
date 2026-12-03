@@ -533,14 +533,15 @@ fn anthropic_auxiliary_tasks_strip_tools_elide_deferred_placeholder_and_clean_de
         "max_tokens": 512,
         "system": [
             { "type": "text", "text": "The assistant is Claude, created by Anthropic." },
-            { "type": "text", "text": "Suggest what the user might ask next." }
+            { "type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude, running within the Claude Agent SDK." },
+            { "type": "text", "text": "You design the live status widget of a coding agent's background job." }
         ],
         "tools": [
             { "name": "Bash", "input_schema": { "type": "object" } },
             { "name": "Read", "input_schema": { "type": "object" } },
             { "name": "DeferredToolPlaceholder", "input_schema": { "type": "object" } }
         ],
-        "messages": [{ "role": "user", "content": "<prompt_suggestion>next step</prompt_suggestion>" }]
+        "messages": [{ "role": "user", "content": "job context" }]
     }))
     .expect("parse anthropic auxiliary request");
 
@@ -564,7 +565,8 @@ fn anthropic_auxiliary_tasks_strip_tools_elide_deferred_placeholder_and_clean_de
         .collect::<Vec<_>>()
         .join("\n");
     assert!(
-        !sys_joined.contains("The assistant is Claude"),
+        !sys_joined.contains("The assistant is Claude")
+            && !sys_joined.contains("running within the Claude Agent SDK"),
         "Claude Desktop persona banner must be stripped in optimized mode"
     );
 

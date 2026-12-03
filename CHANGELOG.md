@@ -13,6 +13,12 @@ All notable changes to this project will be documented in this file.
 
 - Custom stateful provider profiles (`agy-acp`, `codex-app-server`, `grok-acp`) now default to isolated state directories under `~/.liftgate/providers/<id>/` instead of sharing the built-in CLI login directory. Existing custom stateful profiles created without an explicit `--data-dir` now authenticate independently in their isolated directories (`lg provider login <id>` / `lg provider login <id> --cli`). Built-in provider profiles keep their default CLI directories unless a `data_dir` override is configured.
 
+## [0.3.13] - 2026-12-03
+
+### Fixed
+
+- Strip Claude Desktop 6.x's Agent SDK identity banner (`..., running within the Claude Agent SDK.`) across prompt distillation and auxiliary-task classification, compact built-in Claude Desktop Code-tab boilerplate sections (including multi-paragraph `Starting other sessions` and `Task list and wrap-up` essays), and preserve `<preview_tools>`, project memory directory paths, and unfamiliar directives verbatim.
+
 ## [0.3.12] - 2026-12-03
 
 ### Fixed

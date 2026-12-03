@@ -22,13 +22,15 @@ use std::collections::BTreeSet;
 pub use liftgate_prompt_compact::compact_dsh_ptc_ts_sdk;
 use liftgate_prompt_compact::{
     clean_trailing_system_segment, compact_auxiliary_developer_tags,
-    compact_claude_environment_block, compact_codex_app_context, compact_codex_skills_instructions,
-    compact_collaboration_mode, compact_pi_docs_block, compact_system_reminder_skills_block,
-    compact_xml_skills_block_with_tag, extract_all_tag_blocks, extract_all_tag_inners,
-    extract_bounded_git_status, extract_dsh_ptc_ts_fence, extract_instructions_from_tail,
+    compact_claude_desktop_code_tab_segment, compact_claude_environment_block,
+    compact_codex_app_context, compact_codex_skills_instructions, compact_collaboration_mode,
+    compact_pi_docs_block, compact_system_reminder_skills_block, compact_xml_skills_block_with_tag,
+    extract_all_tag_blocks, extract_all_tag_inners, extract_bounded_git_status,
+    extract_claude_memory_dir, extract_dsh_ptc_ts_fence, extract_instructions_from_tail,
     transform_tag_blocks,
 };
 
+pub(crate) use self::distillation::is_claude_persona_banner;
 use crate::canonical::{
     CanonicalMessage, CanonicalPart, CanonicalToolKind, CanonicalToolSpec, ProtocolDeveloperSlot,
     ProtocolDeveloperSlotKind,
