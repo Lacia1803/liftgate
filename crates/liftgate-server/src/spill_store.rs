@@ -213,18 +213,35 @@ impl SpillStore {
         max_lines: usize,
         query: Option<&str>,
     ) -> Result<String, SpillReadError> {
-        const MAX_SPILL_SCAN_BYTES: u64 = 512 * 1024 * 1024;
-        const MAX_SINGLE_LINE_BUFFER_BYTES: usize = 64 * 1024 * 1024;
-        const MAX_SPILL_SLICE_OUTPUT_BYTES: usize = 9_000;
-        const MAX_SPILL_SLICE_LINES: usize = 400;
-
         let file_name = extract_safe_spill_basename(raw_ref)?;
         let target_path = canonicalize_clean(&self.dir).join(file_name);
         let file = fs::File::open(&target_path).map_err(|source| SpillReadError::Open {
             file_name: file_name.to_owned(),
             source,
         })?;
-        let mut reader = io::BufReader::with_capacity(64 * 1024, file);
+        Self::read_slice_from(
+            io::BufReader::with_capacity(64 * 1024, file),
+            file_name,
+            start_line,
+            byte_offset,
+            max_lines,
+            query,
+        )
+    }
+
+    pub(crate) fn read_slice_from(
+        mut reader: impl io::BufRead,
+        file_name: &str,
+        start_line: usize,
+        byte_offset: usize,
+        max_lines: usize,
+        query: Option<&str>,
+    ) -> Result<String, SpillReadError> {
+        const MAX_SPILL_SCAN_BYTES: u64 = 512 * 1024 * 1024;
+        const MAX_SINGLE_LINE_BUFFER_BYTES: usize = 64 * 1024 * 1024;
+        const MAX_SPILL_SLICE_OUTPUT_BYTES: usize = 9_000;
+        const MAX_SPILL_SLICE_LINES: usize = 400;
+
         let mut remaining_scan_bytes = MAX_SPILL_SCAN_BYTES;
 
         let start_ln = start_line.max(1);

@@ -322,7 +322,7 @@ pub(super) fn build_read_context_spill_wire_tool() -> McpWireTool {
     McpWireTool {
         name: READ_CONTEXT_SPILL_MCP_NAME.to_owned(),
         description: Some(
-            "Zero-round-trip gateway reader for full lossless spill files (`~/.liftgate/spills/<slug>-<hash>.txt` or `.json`) referenced in truncation notices. Pass `path` plus `start_line`/`max_lines` or `query`.".to_owned(),
+            "Zero-round-trip gateway reader for complete tool outputs referenced in truncation notices. Pass `path` plus `start_line`/`max_lines` or `query`.".to_owned(),
         ),
         input_schema: read_context_spill_input_schema(),
     }

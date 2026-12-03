@@ -48,7 +48,7 @@ pub async fn execute_proxy(
         .target
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("status"))
     {
         if is_proxy_disable_keyword(raw_target) {
             settings.agy_proxy = None;

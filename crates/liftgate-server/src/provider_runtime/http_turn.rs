@@ -106,9 +106,19 @@ pub(super) async fn execute_stateless_http_turn(
         TaskProtocol::AnthropicMessages => ProtocolHint::AnthropicMessages,
     };
 
+    let spill_limit = resolved
+        .capabilities
+        .effective_spill_limit(&resolved.optimization)
+        .filter(|_| {
+            !req.client_tools.is_empty()
+                && req.auxiliary_task.is_none()
+                && !req.force_native_web_fetch
+                && !req.force_native_web_search
+        });
     let mut noop_spill = NoopSpillSink;
     let native_catalog: Option<McpSessionCatalog> = if (resolved.optimization.tool_virtualization
-        || resolved.optimization.code_mode_enhancements)
+        || resolved.optimization.code_mode_enhancements
+        || spill_limit.is_some())
         && !req.client_tools.is_empty()
     {
         Some(partition_tools_with_config(
@@ -116,7 +126,7 @@ pub(super) async fn execute_stateless_http_turn(
             &req.client_tools,
             VirtualizerPlanConfig {
                 session: McpSessionOptions {
-                    enable_context_spill_reader: false,
+                    enable_context_spill_reader: spill_limit.is_some(),
                 },
                 target_mode: VirtualizationTargetMode::NativeApiTools,
                 budget_override: Some(VirtualizerBudget::NATIVE_PLATFORM_API),
@@ -234,6 +244,9 @@ pub(super) async fn execute_stateless_http_turn(
         &rendered_cow,
         resolved.optimization.strip_billing_noise,
     );
+    let tool_outputs = spill_limit
+        .map(|limit| compact_native_tool_results(&mut working_messages, limit))
+        .unwrap_or_default();
     let harness_sys_block_count = sys_blocks.len();
 
     let bridge_rules = if resolved.optimization.code_mode_enhancements
@@ -290,21 +303,36 @@ pub(super) async fn execute_stateless_http_turn(
     let (step0_ready_tx, step0_ready_rx) =
         tokio::sync::oneshot::channel::<Result<(), GatewayError>>();
 
+    let prompt_cache_key = conversation_keys
+        .iter()
+        .rev()
+        .find_map(|key| key.strip_prefix("sess:pck:"))
+        .filter(|key| !key.is_empty() && key.len() <= 64)
+        .map_or_else(|| format!("lg:{harness_id}"), str::to_owned);
+
     let worker = tokio::spawn(async move {
         let mut step0_ready_tx = Some(step0_ready_tx);
         let turn_deadline = Instant::now() + Duration::from_secs(timeout_secs);
         let mut total_usage = AcpUsage::default();
         let mut continuations: usize = 0;
-        let mut last_wire_bytes: usize = 0;
         let mut last_breakpoints: usize = 0;
         let mut final_stop_reason = "end_turn".to_owned();
         let mut accumulated_messages = req.messages.clone();
         let mut final_assistant_parts: Vec<CanonicalPart> = Vec::new();
-        let mut local_thought_signatures: HashMap<String, String> = HashMap::new();
+        let mut thought_signatures = if resolved.profile.driver == ProviderDriverKind::GoogleGemini
+        {
+            telemetry_for_worker
+                .provider_registry()
+                .collect_thought_signatures(
+                    &resolved.profile.id,
+                    &resolved_model_for_worker,
+                    &working_messages,
+                )
+        } else {
+            HashMap::new()
+        };
         let mut hosted_web_seq: u64 = 0;
         let resp_stem = response_id_stem(&response_id_for_store).to_owned();
-
-        let prompt_cache_key = Some(format!("lg:{provider_id_str}:{harness_id}"));
 
         for _step in 0..=MAX_LOCAL_CONTINUATION_STEPS {
             if cancel_child.is_cancelled() {
@@ -347,19 +375,6 @@ pub(super) async fn execute_stateless_http_turn(
                     .provider_registry()
                     .restore_anthropic_thinking(&mut working_messages);
             }
-            let mut step_thought_signatures = telemetry_for_worker
-                .provider_registry()
-                .collect_thought_signatures(&working_messages);
-            for msg in &working_messages {
-                for part in &msg.parts {
-                    if let CanonicalPart::ToolCall { call_id, .. } = part
-                        && let Some(sig) =
-                            lookup_by_call_id_or_stem(&local_thought_signatures, call_id)
-                    {
-                        step_thought_signatures.insert(call_id.clone(), sig.clone());
-                    }
-                }
-            }
             let driver_input = NativeDriverInput {
                 provider_id: provider_id_str.clone(),
                 driver: resolved.profile.driver,
@@ -378,8 +393,8 @@ pub(super) async fn execute_stateless_http_turn(
                 enable_native_web_fetch: req.enable_native_web_fetch && hosted_web,
                 hosted_web_policy: req.hosted_web_policy.clone(),
                 forced_web_tool,
-                thought_signatures: step_thought_signatures,
-                prompt_cache_key: prompt_cache_key.clone(),
+                thought_signatures: std::mem::take(&mut thought_signatures),
+                prompt_cache_key: Some(prompt_cache_key.clone()),
                 align_cache_breakpoints: matches!(
                     resolved.capabilities.cache_semantics,
                     PromptCacheSemantics::ExplicitBreakpoints
@@ -429,6 +444,7 @@ pub(super) async fn execute_stateless_http_turn(
                 }
             };
 
+            thought_signatures = driver_input.thought_signatures;
             let (step_tx, mut step_rx) =
                 mpsc::channel::<Result<NativeStreamEvent, PlatformApiError>>(128);
             let step_fut = async {
@@ -518,20 +534,15 @@ pub(super) async fn execute_stateless_http_turn(
                                     if let Some(sig) = thought_signature
                                         && !sig.is_empty()
                                     {
-                                        local_thought_signatures.insert(id.clone(), sig.clone());
+                                        thought_signatures.insert(id.clone(), sig.clone());
                                         telemetry_for_worker
                                             .provider_registry()
-                                            .save_thought_signature(id.clone(), sig);
+                                            .save_thought_signature(&resolved.profile.id, &resolved_model_for_worker, &id, sig);
                                     }
                                     emitted_raw_calls.push((id, name, arguments_json, is_custom));
                                 }
                                 NativeStreamEvent::Usage(u) => {
-                                    total_usage.input_tokens = total_usage.input_tokens.saturating_add(u.input_tokens);
-                                    total_usage.output_tokens = total_usage.output_tokens.saturating_add(u.output_tokens);
-                                    total_usage.thought_tokens = total_usage.thought_tokens.saturating_add(u.thought_tokens);
-                                    total_usage.cached_read_tokens = total_usage.cached_read_tokens.saturating_add(u.cached_read_tokens);
-                                    total_usage.cached_write_tokens = total_usage.cached_write_tokens.saturating_add(u.cached_write_tokens);
-                                    total_usage.total_tokens = total_usage.total_tokens.saturating_add(u.total_tokens);
+                                    total_usage = total_usage.saturating_add(u);
                                 }
                                 NativeStreamEvent::AnswerComplete => {
                                     let _ = events_tx.send(TurnEvent::AnswerComplete).await;
@@ -553,7 +564,6 @@ pub(super) async fn execute_stateless_http_turn(
                         step_done = true;
                         match res {
                             Ok(metrics) => {
-                                last_wire_bytes = metrics.wire_body_bytes;
                                 last_breakpoints = metrics.cache_breakpoints_aligned;
                             }
                             Err(err) => {
@@ -629,101 +639,37 @@ pub(super) async fn execute_stateless_http_turn(
                     let decision =
                         cat.routing_table
                             .resolve_call(&wire_name, &parsed_args, &req.client_tools);
-                    match decision {
+                    let (text, is_error, kind) = match decision {
                         VirtualizedCallDecision::LocalReply {
                             text,
                             is_error,
                             kind,
+                        } => (text, is_error, kind),
+                        VirtualizedCallDecision::ReadContextSpill {
+                            path,
+                            start_line,
+                            byte_offset,
+                            max_lines,
+                            query,
                         } => {
-                            let (route, status, error_kind) = match kind {
-                                LocalReplyKind::Search => {
-                                    task_guard.record_zero_rtt_search();
-                                    (
-                                        ToolCallRoute::ZeroRttSearch,
-                                        if is_error {
-                                            ToolCallStatus::Error
-                                        } else {
-                                            ToolCallStatus::Ok
-                                        },
-                                        is_error.then_some(ToolCallErrorKind::ToolError),
+                            let result = tool_outputs
+                                .get(&path)
+                                .ok_or_else(|| "Unknown tool output in this request.".to_owned())
+                                .and_then(|output| {
+                                    crate::spill_store::SpillStore::read_slice_from(
+                                        output.as_bytes(),
+                                        &path,
+                                        start_line,
+                                        byte_offset,
+                                        max_lines,
+                                        query.as_deref(),
                                     )
-                                }
-                                LocalReplyKind::PreflightError => {
-                                    task_guard.record_zero_rtt_preflight_heal();
-                                    (
-                                        ToolCallRoute::ZeroRttPreflight,
-                                        ToolCallStatus::PreflightRejected,
-                                        Some(ToolCallErrorKind::PreflightRejected),
-                                    )
-                                }
-                                LocalReplyKind::DisabledTool => {
-                                    task_guard.record_zero_rtt_preflight_heal();
-                                    (
-                                        ToolCallRoute::ZeroRttPreflight,
-                                        ToolCallStatus::PreflightRejected,
-                                        Some(ToolCallErrorKind::DisabledTool),
-                                    )
-                                }
-                                LocalReplyKind::SpillRead => (
-                                    ToolCallRoute::ZeroRttSpillRead,
-                                    if is_error {
-                                        ToolCallStatus::Error
-                                    } else {
-                                        ToolCallStatus::Ok
-                                    },
-                                    is_error.then_some(ToolCallErrorKind::ToolError),
-                                ),
-                            };
-                            task_guard.record_local_tool_call(
-                                ToolCallStart {
-                                    call_id: call_id.clone(),
-                                    route,
-                                    wire_tool_name: wire_name.clone(),
-                                    client_tool_name: None,
-                                    is_orchestrator: false,
-                                    code_language: None,
-                                    wire_arguments: raw_args.clone(),
-                                    client_arguments: None,
-                                    v4a_auto_repaired: false,
-                                },
-                                ToolCallOutcome {
-                                    status,
-                                    error_kind,
-                                    raw_bytes: text.len(),
-                                    text: text.clone(),
-                                    images: Vec::new(),
-                                    forwarded_output: None,
-                                    sanitized: false,
-                                    spilled: false,
-                                },
-                                started_ms,
-                            );
-                            local_continuation_parts.push(CanonicalPart::ToolCall {
-                                call_id: call_id.clone(),
-                                name: wire_name,
-                                arguments: raw_args,
-                                is_custom: raw_is_custom,
-                            });
-                            local_result_parts.push(CanonicalPart::ToolResult {
-                                call_id,
-                                output: text,
-                                is_error,
-                            });
-                        }
-                        VirtualizedCallDecision::ReadContextSpill { path, .. } => {
-                            local_continuation_parts.push(CanonicalPart::ToolCall {
-                                call_id: call_id.clone(),
-                                name: wire_name,
-                                arguments: raw_args,
-                                is_custom: raw_is_custom,
-                            });
-                            local_result_parts.push(CanonicalPart::ToolResult {
-                                call_id,
-                                output: format!(
-                                    "Spill file `{path}` not active on native API turn."
-                                ),
-                                is_error: true,
-                            });
+                                    .map_err(|e| e.to_string())
+                                });
+                            match result {
+                                Ok(slice) => (slice, false, LocalReplyKind::SpillRead),
+                                Err(message) => (message, true, LocalReplyKind::SpillRead),
+                            }
                         }
                         VirtualizedCallDecision::ForwardToClient {
                             client_name,
@@ -775,8 +721,66 @@ pub(super) async fn execute_stateless_http_turn(
                                     is_custom,
                                 })
                                 .await;
+                            continue;
                         }
-                    }
+                    };
+                    let (route, status, error_kind) = match kind {
+                        LocalReplyKind::Search => {
+                            task_guard.record_zero_rtt_search();
+                            (
+                                ToolCallRoute::ZeroRttSearch,
+                                if is_error {
+                                    ToolCallStatus::Error
+                                } else {
+                                    ToolCallStatus::Ok
+                                },
+                                is_error.then_some(ToolCallErrorKind::ToolError),
+                            )
+                        }
+                        LocalReplyKind::PreflightError | LocalReplyKind::DisabledTool => {
+                            task_guard.record_zero_rtt_preflight_heal();
+                            (
+                                ToolCallRoute::ZeroRttPreflight,
+                                ToolCallStatus::PreflightRejected,
+                                Some(ToolCallErrorKind::PreflightRejected),
+                            )
+                        }
+                        LocalReplyKind::SpillRead => (
+                            ToolCallRoute::ZeroRttSpillRead,
+                            if is_error {
+                                ToolCallStatus::Error
+                            } else {
+                                ToolCallStatus::Ok
+                            },
+                            is_error.then_some(ToolCallErrorKind::ToolError),
+                        ),
+                    };
+                    task_guard.record_local_tool_call(
+                        ToolCallStart {
+                            call_id: call_id.clone(),
+                            route,
+                            wire_tool_name: wire_name.clone(),
+                            client_tool_name: None,
+                            is_orchestrator: false,
+                            code_language: None,
+                            wire_arguments: raw_args.clone(),
+                            client_arguments: None,
+                            v4a_auto_repaired: false,
+                        },
+                        ToolCallOutcome::local(text.clone(), status, error_kind),
+                        started_ms,
+                    );
+                    local_continuation_parts.push(CanonicalPart::ToolCall {
+                        call_id: call_id.clone(),
+                        name: wire_name,
+                        arguments: raw_args,
+                        is_custom: raw_is_custom,
+                    });
+                    local_result_parts.push(CanonicalPart::ToolResult {
+                        call_id,
+                        output: text,
+                        is_error,
+                    });
                 } else {
                     let is_custom = raw_is_custom || custom_tool_names.contains(&wire_name);
                     let unwrapped_args = if is_custom && !raw_is_custom {
@@ -879,16 +883,12 @@ pub(super) async fn execute_stateless_http_turn(
             optimization_mode: opt_mode,
             isomorphic_wire: resolved.capabilities.is_isomorphic_ingress(protocol),
             raw_system_bytes,
-            forwarded_system_bytes: forwarded_system_bytes
-                .max(last_wire_bytes.min(forwarded_system_bytes)),
+            forwarded_system_bytes,
             raw_tool_count,
             raw_tool_bytes,
             forwarded_tool_count,
             forwarded_tool_bytes,
-            spill_enabled: resolved
-                .capabilities
-                .effective_spill_limit(&resolved.optimization)
-                .is_some(),
+            spill_enabled: spill_limit.is_some(),
             cache_breakpoints_aligned: last_breakpoints,
             zero_rtt_continuations: continuations,
         };

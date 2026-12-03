@@ -13,6 +13,13 @@ All notable changes to this project will be documented in this file.
 
 - Custom stateful provider profiles (`agy-acp`, `codex-app-server`, `grok-acp`) now default to isolated state directories under `~/.liftgate/providers/<id>/` instead of sharing the built-in CLI login directory. Existing custom stateful profiles created without an explicit `--data-dir` now authenticate independently in their isolated directories (`lg provider login <id>` / `lg provider login <id> --cli`). Built-in provider profiles keep their default CLI directories unless a `data_dir` override is configured.
 
+### Fixed
+
+- Gemini 3 and 4 can resume imported tool histories and conversations after a gateway restart. Liftgate preserves available signatures per provider instance and model, supplies Gemini’s documented history placeholder for unsigned call batches, and keeps new user prompts separate from tool responses.
+- Optimized Gemini requests send up to 16 KiB per tool result. The model can retrieve omitted lines or search the complete output with `read_context_spill` inside the same request. Passthrough keeps full results inline.
+- Official OpenAI GPT-6.2 Responses requests keep reusable developer instructions in the cacheable prefix, honor caller cache keys, and report cache writes separately from cache reads and uncached input.
+- `lg proxy status` displays the current configuration without writing settings or restarting the gateway. Truncated curl streams report transport failures, and a completed OpenAI response can finish before the connection closes.
+
 ## [0.3.13] - 2026-12-03
 
 ### Fixed

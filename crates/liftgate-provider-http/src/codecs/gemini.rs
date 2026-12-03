@@ -114,16 +114,19 @@ fn sanitize_gemini_schema(raw: &Value) -> Value {
 /// Whether a Gemini model accepts built-in tools (`googleSearch`) next to
 /// `functionDeclarations` ("tool context circulation"), documented for Gemini 3 and 4 only.
 pub fn gemini_supports_tool_combination(model: &str) -> bool {
+    gemini_major_version(model).is_some_and(|major| major >= 3)
+}
+
+fn gemini_major_version(model: &str) -> Option<u32> {
     let clean = model.trim();
-    let Some(rest) = clean
-        .strip_prefix("models/")
-        .unwrap_or(clean)
-        .strip_prefix("gemini-")
-    else {
-        return false;
-    };
-    let major: String = rest.chars().take_while(char::is_ascii_digit).collect();
-    major.parse::<u32>().is_ok_and(|m| m >= 3)
+    let slug = clean
+        .trim_start_matches("models/")
+        .strip_prefix("gemini-")?;
+    let digits = slug.len()
+        - slug
+            .trim_start_matches(|ch: char| ch.is_ascii_digit())
+            .len();
+    slug.get(..digits)?.parse().ok()
 }
 
 pub(super) fn build_google_gemini_request(
@@ -156,6 +159,9 @@ pub(super) fn build_google_gemini_request(
         |role: &'static str, part: Value, list: &mut Vec<(&'static str, Vec<Value>)>| {
             if let Some((last_role, last_parts)) = list.last_mut()
                 && *last_role == role
+                // A new user prompt after function results starts a new Gemini turn.
+                && !(role == "user" && part.get("text").is_some()
+                    && last_parts.last().is_some_and(|p| p.get("functionResponse").is_some()))
             {
                 last_parts.push(part);
             } else {
@@ -245,6 +251,18 @@ pub(super) fn build_google_gemini_request(
         }
     }
 
+    // A restarted gateway or an imported harness transcript may have no native signature.
+    // Gemini documents a placeholder for reconstructed history. Only the first call of a
+    // parallel batch requires it; real signatures stay on the exact parts that carried them.
+    if gemini_major_version(model_clean).is_some_and(|major| major >= 3) {
+        for (_, parts) in &mut contents {
+            if let Some(first_call) = parts.iter_mut().find(|p| p.get("functionCall").is_some())
+                && first_call.get("thoughtSignature").is_none()
+            {
+                first_call["thoughtSignature"] = json!("context_engineering_is_the_way_to_go");
+            }
+        }
+    }
     let contents_json: Vec<Value> = contents
         .into_iter()
         .map(|(role, parts)| json!({ "role": role, "parts": parts }))
@@ -435,11 +453,7 @@ pub fn build_gemini_thinking_config(
         }
         return Some(Value::Object(cfg));
     }
-    let major_digits: String = after_gemini
-        .chars()
-        .take_while(char::is_ascii_digit)
-        .collect();
-    let major = major_digits.parse::<u32>().ok()?;
+    let major = gemini_major_version(slug)?;
     if major < 3 {
         return None;
     }

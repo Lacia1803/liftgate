@@ -12,9 +12,7 @@ use liftgate_provider_http::{
     NativeWireTool, PlatformApiError, discover_http_models, open_driver_sse_step,
     pump_opened_driver_sse_step,
 };
-use liftgate_provider_registry::{
-    lookup_by_call_id_or_stem, normalize_tool_call_stem, push_affinity_key, which_in_path,
-};
+use liftgate_provider_registry::{normalize_tool_call_stem, push_affinity_key, which_in_path};
 use liftgate_provider_stateful::{
     adapters::{
         DialectTurnOutcome, DynamicToolDisposition, HostedWebActivity, ResumedToolOutput,

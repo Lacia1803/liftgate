@@ -8,6 +8,7 @@ use liftgate_types::canonical::{
     CanonicalMessage, CanonicalPart, CanonicalRole, CanonicalToolSpec, ProtocolDeveloperSlot,
 };
 use liftgate_types::harness_prompt::DetectedHarness;
+use liftgate_types::{config::ModelId, provider::ProviderId};
 use serde::{Deserialize, Serialize};
 
 use crate::persist::read_json_lenient;
@@ -286,12 +287,27 @@ impl<V> CallIdCache<V> {
     }
 }
 
-/// Gemini `thoughtSignature`s that must be replayed on every function call of the history.
+/// Gemini signatures from native tool calls, scoped to the issuing instance and model.
 pub(crate) type ThoughtSignatureCache = CallIdCache<String>;
+
+pub(crate) fn gemini_signature_key(
+    provider: &ProviderId,
+    model: &ModelId,
+    call_id: &str,
+) -> String {
+    format!(
+        "{}/{}\0{}",
+        provider.as_str(),
+        model.as_str(),
+        normalize_tool_call_stem(call_id)
+    )
+}
 
 /// Collects the cached signature of every tool call in `messages`.
 pub(crate) fn collect_signatures_for(
     cache: &ThoughtSignatureCache,
+    provider: &ProviderId,
+    model: &ModelId,
     messages: &[CanonicalMessage],
 ) -> HashMap<String, String> {
     messages
@@ -299,7 +315,8 @@ pub(crate) fn collect_signatures_for(
         .flat_map(|msg| msg.parts.iter())
         .filter_map(|part| match part {
             CanonicalPart::ToolCall { call_id, .. } => cache
-                .lookup(call_id)
+                .by_call_id
+                .get(&gemini_signature_key(provider, model, call_id))
                 .map(|sig| (call_id.clone(), sig.clone())),
             _ => None,
         })
@@ -372,12 +389,19 @@ mod tests {
     #[test]
     fn thought_signatures_match_across_harness_prefix_rewrites() {
         let mut cache = ThoughtSignatureCache::default();
-        cache.insert("call_xyz".to_owned(), "sig".to_owned());
+        let provider = ProviderId::gemini();
+        let model = ModelId::try_new("gemini-4-carbon").unwrap();
+        cache.insert(
+            gemini_signature_key(&provider, &model, "call_xyz"),
+            "sig".to_owned(),
+        );
         let msgs = vec![CanonicalMessage {
             role: CanonicalRole::Assistant,
             parts: vec![call("toolu_xyz")],
         }];
-        let found = collect_signatures_for(&cache, &msgs);
+        let other = ProviderId::try_new("gemini-other").unwrap();
+        assert!(collect_signatures_for(&cache, &other, &model, &msgs).is_empty());
+        let found = collect_signatures_for(&cache, &provider, &model, &msgs);
         assert_eq!(found.get("toolu_xyz").map(String::as_str), Some("sig"));
     }
 

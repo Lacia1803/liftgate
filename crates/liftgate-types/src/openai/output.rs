@@ -190,6 +190,7 @@ impl From<AcpUsage> for ResponsesUsage {
             input_tokens,
             input_tokens_details: InputTokensDetails {
                 cached_tokens: u.cached_read_tokens,
+                cache_write_tokens: u.cached_write_tokens,
             },
             output_tokens: u.output_tokens,
             output_tokens_details: OutputTokensDetails {
@@ -203,6 +204,12 @@ impl From<AcpUsage> for ResponsesUsage {
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
 pub struct InputTokensDetails {
     pub cached_tokens: u64,
+    #[serde(default, skip_serializing_if = "is_zero_tokens")]
+    pub cache_write_tokens: u64,
+}
+
+fn is_zero_tokens(count: &u64) -> bool {
+    *count == 0
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]

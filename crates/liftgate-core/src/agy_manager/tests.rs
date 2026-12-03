@@ -213,6 +213,28 @@ fn main() {{
 }
 
 #[tokio::test]
+async fn proxy_status_preserves_saved_settings() {
+    let root = std::env::temp_dir().join(format!("lg-proxy-{}", Uuid::new_v4()));
+    let paths = StatePaths::resolve(Some(root.clone())).unwrap();
+    let mut settings = paths.read_settings().unwrap();
+    settings.agy_proxy = Some(ProxyUrl::try_new("7890").unwrap());
+    paths.write_settings(&settings).unwrap();
+    let before = fs::read(paths.settings_file()).unwrap();
+    let status = execute_proxy(
+        &paths,
+        &ProxyArgs {
+            target: Some("status".into()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert!(!status.updated && !status.daemon_restarted);
+    assert_eq!(fs::read(paths.settings_file()).unwrap(), before);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
 async fn proxy_injection_rollback_and_idle_auto_update_hot_swap_end_to_end() {
     use liftgate_server::acp_client::LiveAcpConfig;
     use liftgate_types::config::GatewayLimits;

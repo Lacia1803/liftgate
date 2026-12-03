@@ -603,7 +603,8 @@ impl ProviderCapabilities {
                 tool_dispatch: ToolDispatchStyle::NativeParallel,
                 cache_semantics: PromptCacheSemantics::ImplicitPrefix,
                 single_turn_input_limit_bytes: None,
-                tool_result_spill_limit_bytes: None,
+                // Bound repeated tool output on long stateless conversations.
+                tool_result_spill_limit_bytes: NonZeroUsize::new(16 * 1024),
                 eager_tool_wire_budget_bytes: NonZeroUsize::new(NATIVE_API_EAGER_TOOL_BUDGET_BYTES),
                 supports_custom_freeform_tools: false,
                 supports_native_web_search: true,

@@ -40,3 +40,51 @@ fn non_agy_model_resolution_strips_effort_and_window_tags() {
     assert_eq!(cd_model.as_str(), "gemini-4-carbon");
     assert_eq!(cd_eff, Some(ReasoningEffort::High));
 }
+
+#[test]
+fn native_tool_output_replay_keeps_a_stable_prefix_and_serves_the_omitted_middle() {
+    let output = format!(
+        "{}\nneedle in the middle\n{}",
+        "head line\n".repeat(2000),
+        "tail line\n".repeat(2000)
+    );
+    let old = CanonicalMessage {
+        role: CanonicalRole::User,
+        parts: vec![CanonicalPart::ToolResult {
+            call_id: "c1".into(),
+            output: output.clone(),
+            is_error: false,
+        }],
+    };
+    let limit = std::num::NonZeroUsize::new(16 * 1024).unwrap();
+    let mut first = vec![old.clone()];
+    let mut next = vec![
+        old,
+        CanonicalMessage {
+            role: CanonicalRole::User,
+            parts: vec![CanonicalPart::Text("continue".into())],
+        },
+    ];
+    let spills = compact_native_tool_results(&mut first, limit);
+    assert_eq!(compact_native_tool_results(&mut next, limit), spills);
+    assert_eq!(first[0], next[0]);
+    let CanonicalPart::ToolResult {
+        output: excerpt, ..
+    } = &first[0].parts[0]
+    else {
+        panic!("expected a tool result")
+    };
+    let (path, source) = spills.iter().next().unwrap();
+    assert!(excerpt.len() <= limit.get() && excerpt.contains(path) && !excerpt.contains("needle"));
+    let slice = crate::spill_store::SpillStore::read_slice_from(
+        source.as_bytes(),
+        path,
+        1,
+        0,
+        10,
+        Some("needle"),
+    )
+    .unwrap();
+    assert!(slice.contains("needle in the middle"));
+    assert_eq!(*source, output);
+}

@@ -216,6 +216,29 @@ fn gemini_preserves_custom_tool_schema_keys_and_thinking_config() {
         r#"{"query":"hello"}"#
     );
 
+    assert!(
+        jf_body["contents"][1]["parts"][1]
+            .get("thoughtSignature")
+            .is_none()
+    );
+    json_freeform_in.thought_signatures.clear();
+    json_freeform_in.messages.push(CanonicalMessage {
+        role: CanonicalRole::User,
+        parts: vec![CanonicalPart::Text("continue".into())],
+    });
+    let (restarted, _) = crate::build_driver_http_request(&json_freeform_in).unwrap();
+    let replay: Value = serde_json::from_slice(restarted.body.as_deref().unwrap()).unwrap();
+    assert_eq!(
+        replay["contents"][1]["parts"][0]["thoughtSignature"],
+        "context_engineering_is_the_way_to_go"
+    );
+    assert!(
+        replay["contents"][1]["parts"][1]
+            .get("thoughtSignature")
+            .is_none()
+    );
+    assert_eq!(replay["contents"][3]["parts"][0]["text"], "continue");
+
     let mut xhigh_in = gemini_in.clone();
     xhigh_in.effort = Some(liftgate_types::canonical::ReasoningEffort::XHigh);
     let (xhigh_spec, _) = crate::build_driver_http_request(&xhigh_in).expect("xhigh gemini");

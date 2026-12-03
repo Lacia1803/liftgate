@@ -3,7 +3,7 @@ use super::*;
 #[derive(Clone, Debug, Default, Args)]
 pub struct ProxyArgs {
     /// Proxy URL (`http://127.0.0.1:7890`, `socks5://127.0.0.1:1080`), port shorthand (`7890`),
-    /// `system` (import OS/env proxy), or `off` / `clear` / `none` (disable proxy).
+    /// `status` (show without saving), `system` (import OS/env proxy), or `off` / `clear` / `none` (disable proxy).
     pub target: Option<String>,
 
     /// Clear the configured proxy so `agy` connects directly (default behavior).

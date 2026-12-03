@@ -85,7 +85,7 @@ impl CodexRollover {
         let input_tokens = self.window_tokens.saturating_add(1).max(used_tokens);
         Some(ResponsesUsage {
             input_tokens,
-            input_tokens_details: InputTokensDetails { cached_tokens: 0 },
+            input_tokens_details: InputTokensDetails::default(),
             output_tokens: 0,
             output_tokens_details: OutputTokensDetails {
                 reasoning_tokens: 0,

@@ -21,8 +21,8 @@ use serde::{Deserialize, Serialize};
 use crate::affinity::SessionAffinityStore;
 use crate::continuation::{
     AnthropicThinkingCache, ResponseContinuationStore, StoredResponseContinuation,
-    ThoughtSignatureCache, collect_signatures_for, is_self_contained_continuation,
-    restore_thinking_into,
+    ThoughtSignatureCache, collect_signatures_for, gemini_signature_key,
+    is_self_contained_continuation, restore_thinking_into,
 };
 use crate::conversation::{ConversationTracker, ConversationTurn};
 use crate::error::ProviderRegistryError;
@@ -791,18 +791,27 @@ impl ProviderRegistry {
         }
     }
 
-    pub fn save_thought_signature(&self, call_id: String, signature: String) {
-        if !signature.is_empty() {
-            lock(&self.thought_signatures).insert(call_id, signature);
+    pub fn save_thought_signature(
+        &self,
+        provider: &ProviderId,
+        model: &ModelId,
+        call_id: &str,
+        signature: String,
+    ) {
+        if !call_id.is_empty() && !signature.is_empty() {
+            lock(&self.thought_signatures)
+                .insert(gemini_signature_key(provider, model, call_id), signature);
         }
     }
 
     #[must_use]
     pub fn collect_thought_signatures(
         &self,
+        provider: &ProviderId,
+        model: &ModelId,
         messages: &[CanonicalMessage],
     ) -> HashMap<String, String> {
-        collect_signatures_for(&lock(&self.thought_signatures), messages)
+        collect_signatures_for(&lock(&self.thought_signatures), provider, model, messages)
     }
 
     pub fn save_anthropic_thinking(&self, call_id: String, blocks: Vec<CanonicalPart>) {

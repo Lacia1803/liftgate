@@ -122,6 +122,36 @@ pub(crate) fn retain_outbound_media<'a>(
     out
 }
 
+/// Keep oversized tool output available to the local reader for this request only. The
+/// content-addressed reference and excerpt are identical when a harness replays its history.
+pub(super) fn compact_native_tool_results(
+    messages: &mut [CanonicalMessage],
+    limit: std::num::NonZeroUsize,
+) -> HashMap<String, String> {
+    use liftgate_types::session_key::{
+        format_content_addressed_spill_filename, truncate_head_tail_lines,
+    };
+
+    let mut outputs = HashMap::new();
+    for part in messages.iter_mut().flat_map(|msg| &mut msg.parts) {
+        if let CanonicalPart::ToolResult { output, .. } = part
+            && output.len() > limit.get()
+        {
+            let path = format_content_addressed_spill_filename("tool output", output);
+            let notice =
+                format!("\nUse read_context_spill with path `{path}` for the complete output.");
+            let mut excerpt = truncate_head_tail_lines(
+                output,
+                limit.get().saturating_sub(notice.len()),
+                "tool output",
+            );
+            excerpt.push_str(&notice);
+            outputs.insert(path, std::mem::replace(output, excerpt));
+        }
+    }
+    outputs
+}
+
 pub(super) fn split_system_and_conversation_messages(
     rendered: &[CanonicalMessage],
     strip_billing: bool,
