@@ -359,9 +359,12 @@ pub(super) async fn login_provider(
         if let Some(ref dir) = data_dir {
             cmd.env("CODEX_HOME", dir);
         }
-        if let Some(px) = reg.effective_proxy_for(&profile) {
-            for &key in liftgate_server::platform::OUTBOUND_PROXY_ENV_KEYS {
+        let proxy = reg.effective_proxy_for(&profile);
+        for &key in liftgate_server::platform::OUTBOUND_PROXY_ENV_KEYS {
+            if let Some(px) = &proxy {
                 cmd.env(key, px.as_str());
+            } else if profile.force_direct_proxy {
+                cmd.env_remove(key);
             }
         }
         let status = cmd
@@ -564,43 +567,51 @@ pub(super) async fn remove_provider(
     let id = parse_provider_id(&args.id)?;
     let reg = load_local_registry(state_paths)?;
     let is_builtin = ProviderId::is_builtin_id_or_alias(id.as_str());
-    let prior_profile = reg.config_snapshot().get(&id).cloned();
-    let explicit_dir = prior_profile
-        .as_ref()
-        .and_then(|p| p.explicit_data_dir().map(std::path::Path::to_path_buf));
-    let managed_dir = prior_profile.as_ref().and_then(|p| {
-        if p.explicit_data_dir().is_none() {
-            reg.default_instance_data_dir(p.driver, &id)
-        } else {
-            None
-        }
-    });
+    let profile = reg.profile(&id);
+    let data_dir = profile.as_ref().and_then(|p| reg.resolved_data_dir(p));
     if !reg.remove_provider(&id).map_err(registry_error)? {
         return Err(unknown_provider(&id));
     }
     let mut hint = None;
-    if !is_builtin {
-        if let Some(dir) = managed_dir {
-            if args.purge {
-                if let Err(err) = std::fs::remove_dir_all(&dir)
-                    && err.kind() != std::io::ErrorKind::NotFound
-                {
-                    return Err(CliError::StateIo {
-                        path: dir,
-                        source: err,
-                    });
-                }
-            } else if dir.exists() {
-                hint = Some(format!(
-                    "Isolated profile data was left at `{}`; delete it manually if no longer needed.",
-                    dir.display()
-                ));
-            }
-        } else if let Some(dir) = explicit_dir
-            && dir.exists()
+    if !is_builtin
+        && let Some(dir) = data_dir
+        && dir.exists()
+    {
+        if profile
+            .as_ref()
+            .and_then(ProviderProfileConfig::explicit_data_dir)
+            .is_some()
         {
             hint = Some(format!(
-                "Custom data directory `{}` was left untouched; delete it manually if no longer needed.",
+                "Custom data directory `{}` was preserved.",
+                dir.display()
+            ));
+        } else if args.purge {
+            // A second profile may explicitly point into this managed directory, including via a symlink.
+            let managed = liftgate_server::platform::canonicalize_clean(&dir);
+            let shared_by = reg.config_snapshot().providers.into_iter().find(|p| {
+                reg.resolved_data_dir(p).is_some_and(|other| {
+                    let other = liftgate_server::platform::canonicalize_clean(&other);
+                    other.starts_with(&managed) || managed.starts_with(&other)
+                })
+            });
+            if let Some(peer) = shared_by {
+                hint = Some(format!(
+                    "Preserved `{}` because provider `{}` uses this directory tree.",
+                    dir.display(),
+                    peer.id
+                ));
+            } else if let Err(err) = std::fs::remove_dir_all(&dir)
+                && err.kind() != std::io::ErrorKind::NotFound
+            {
+                return Err(CliError::StateIo {
+                    path: dir,
+                    source: err,
+                });
+            }
+        } else {
+            hint = Some(format!(
+                "Isolated profile data was left at `{}`; delete it manually if no longer needed.",
                 dir.display()
             ));
         }
@@ -705,6 +716,43 @@ mod tests {
         assert!(report_purge.hint.is_none());
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn purging_an_instance_preserves_another_profiles_nested_state() {
+        let root = unique_temp_dir("purge-shared");
+        let paths = StatePaths::resolve(Some(root.clone())).unwrap();
+        let reg = load_local_registry(&paths).unwrap();
+        let owner = ProviderProfileConfig::builtin(
+            ProviderId::try_new("agy-owner").unwrap(),
+            ProviderDriverKind::AgyAcp,
+        );
+        let shared = reg
+            .resolved_data_dir(&owner)
+            .unwrap()
+            .join("second-account");
+        std::fs::create_dir_all(&shared).unwrap();
+        std::fs::write(shared.join("marker"), b"peer state").unwrap();
+        reg.upsert_provider(owner, None).unwrap();
+        let mut peer = ProviderProfileConfig::builtin(
+            ProviderId::try_new("agy-peer").unwrap(),
+            ProviderDriverKind::AgyAcp,
+        );
+        peer.data_dir = Some(shared.clone());
+        reg.upsert_provider(peer, None).unwrap();
+        let report = remove_provider(
+            &paths,
+            &GatewayLink::Offline,
+            ProviderRemoveArgs {
+                id: "agy-owner".into(),
+                purge: true,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read(shared.join("marker")).unwrap(), b"peer state");
+        assert!(report.hint.unwrap().contains("agy-peer"));
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

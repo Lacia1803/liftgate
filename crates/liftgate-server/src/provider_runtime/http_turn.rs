@@ -319,41 +319,24 @@ pub(super) async fn execute_stateless_http_turn(
         let mut final_stop_reason = "end_turn".to_owned();
         let mut accumulated_messages = req.messages.clone();
         let mut final_assistant_parts: Vec<CanonicalPart> = Vec::new();
+        let signature_scope = resolved.signature_scope(&resolved_model_for_worker);
         let mut thought_signatures = if resolved.profile.driver == ProviderDriverKind::GoogleGemini
         {
             telemetry_for_worker
                 .provider_registry()
-                .collect_thought_signatures(
-                    &resolved.profile.id,
-                    &resolved_model_for_worker,
-                    &working_messages,
-                )
+                .collect_thought_signatures(signature_scope, &working_messages)
         } else {
             HashMap::new()
         };
         let mut hosted_web_seq: u64 = 0;
         let resp_stem = response_id_stem(&response_id_for_store).to_owned();
 
-        for _step in 0..=MAX_LOCAL_CONTINUATION_STEPS {
+        loop {
             if cancel_child.is_cancelled() {
                 return;
             }
             let remaining_timeout = turn_deadline.saturating_duration_since(Instant::now());
             if remaining_timeout.is_zero() {
-                if let Some(tx) = step0_ready_tx.take() {
-                    let acp_err = AcpError::TurnTimeout {
-                        seconds: timeout_secs,
-                    };
-                    task_guard.fail_with_context(
-                        acp_err.to_string(),
-                        Some(TurnCompletionDiagnostics::for_failure(
-                            &req,
-                            bridge_rules.as_deref(),
-                        )),
-                    );
-                    let _ = tx.send(Err(GatewayError::Acp { source: acp_err }));
-                    return;
-                }
                 let acp_err = AcpError::TurnTimeout {
                     seconds: timeout_secs,
                 };
@@ -364,7 +347,11 @@ pub(super) async fn execute_stateless_http_turn(
                         bridge_rules.as_deref(),
                     )),
                 );
-                let _ = events_tx.send(TurnEvent::Failed(Arc::new(acp_err))).await;
+                if let Some(tx) = step0_ready_tx.take() {
+                    let _ = tx.send(Err(GatewayError::Acp { source: acp_err }));
+                } else {
+                    let _ = events_tx.send(TurnEvent::Failed(Arc::new(acp_err))).await;
+                }
                 return;
             }
             if matches!(
@@ -373,7 +360,7 @@ pub(super) async fn execute_stateless_http_turn(
             ) {
                 telemetry_for_worker
                     .provider_registry()
-                    .restore_anthropic_thinking(&mut working_messages);
+                    .restore_anthropic_thinking(signature_scope, &mut working_messages);
             }
             let driver_input = NativeDriverInput {
                 provider_id: provider_id_str.clone(),
@@ -537,7 +524,7 @@ pub(super) async fn execute_stateless_http_turn(
                                         thought_signatures.insert(id.clone(), sig.clone());
                                         telemetry_for_worker
                                             .provider_registry()
-                                            .save_thought_signature(&resolved.profile.id, &resolved_model_for_worker, &id, sig);
+                                            .save_thought_signature(signature_scope, &id, sig);
                                     }
                                     emitted_raw_calls.push((id, name, arguments_json, is_custom));
                                 }
@@ -606,6 +593,7 @@ pub(super) async fn execute_stateless_http_turn(
                 telemetry_for_worker
                     .provider_registry()
                     .save_anthropic_thinking(
+                        signature_scope,
                         first_call_id.clone(),
                         step_signed_thinking_parts.clone(),
                     );
@@ -724,37 +712,15 @@ pub(super) async fn execute_stateless_http_turn(
                             continue;
                         }
                     };
-                    let (route, status, error_kind) = match kind {
-                        LocalReplyKind::Search => {
-                            task_guard.record_zero_rtt_search();
-                            (
-                                ToolCallRoute::ZeroRttSearch,
-                                if is_error {
-                                    ToolCallStatus::Error
-                                } else {
-                                    ToolCallStatus::Ok
-                                },
-                                is_error.then_some(ToolCallErrorKind::ToolError),
-                            )
-                        }
+                    match kind {
+                        LocalReplyKind::Search => task_guard.record_zero_rtt_search(),
                         LocalReplyKind::PreflightError | LocalReplyKind::DisabledTool => {
-                            task_guard.record_zero_rtt_preflight_heal();
-                            (
-                                ToolCallRoute::ZeroRttPreflight,
-                                ToolCallStatus::PreflightRejected,
-                                Some(ToolCallErrorKind::PreflightRejected),
-                            )
+                            task_guard.record_zero_rtt_preflight_heal()
                         }
-                        LocalReplyKind::SpillRead => (
-                            ToolCallRoute::ZeroRttSpillRead,
-                            if is_error {
-                                ToolCallStatus::Error
-                            } else {
-                                ToolCallStatus::Ok
-                            },
-                            is_error.then_some(ToolCallErrorKind::ToolError),
-                        ),
-                    };
+                        LocalReplyKind::SpillRead => {}
+                    }
+                    let (route, status, error_kind) =
+                        crate::tool_calls::local_reply_classification(kind, is_error);
                     task_guard.record_local_tool_call(
                         ToolCallStart {
                             call_id: call_id.clone(),
@@ -838,8 +804,21 @@ pub(super) async fn execute_stateless_http_turn(
                 break;
             }
 
-            // Gateway answered 100% of this step's tool calls locally in 0-RTT; continue seamlessly!
-            continuations = continuations.saturating_add(1);
+            if continuations == MAX_LOCAL_CONTINUATION_STEPS {
+                let err = AcpError::LocalContinuationLimit {
+                    limit: MAX_LOCAL_CONTINUATION_STEPS,
+                };
+                task_guard.fail_with_context(
+                    err.to_string(),
+                    Some(TurnCompletionDiagnostics::for_failure(
+                        &req,
+                        bridge_rules.as_deref(),
+                    )),
+                );
+                let _ = events_tx.send(TurnEvent::Failed(Arc::new(err))).await;
+                return;
+            }
+            continuations += 1;
             accumulated_messages.push(CanonicalMessage {
                 role: CanonicalRole::Assistant,
                 parts: local_continuation_parts.clone(),

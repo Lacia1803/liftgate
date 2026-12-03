@@ -21,8 +21,8 @@ use serde::{Deserialize, Serialize};
 use crate::affinity::SessionAffinityStore;
 use crate::continuation::{
     AnthropicThinkingCache, ResponseContinuationStore, StoredResponseContinuation,
-    ThoughtSignatureCache, collect_signatures_for, gemini_signature_key,
-    is_self_contained_continuation, restore_thinking_into,
+    ThoughtSignatureCache, collect_signatures_for, is_self_contained_continuation,
+    restore_thinking_into,
 };
 use crate::conversation::{ConversationTracker, ConversationTurn};
 use crate::error::ProviderRegistryError;
@@ -121,6 +121,23 @@ pub struct ResolvedProvider {
     pub optimization: OptimizationPolicy,
     pub api_key: Option<String>,
     pub effective_proxy: Option<ProxyUrl>,
+}
+
+/// Process-local cache scope for signed history from one provider account and model.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct SignatureScope(pub(crate) u64);
+
+impl ResolvedProvider {
+    #[must_use]
+    pub fn signature_scope(&self, model: &ModelId) -> SignatureScope {
+        SignatureScope(PROCESS_HASH_KEY.hash_one((
+            &self.profile.id,
+            self.profile.driver,
+            self.profile.effective_endpoint(),
+            &self.api_key,
+            model,
+        )))
+    }
 }
 
 /// Transport-agnostic routing inputs extracted from one HTTP request.
@@ -791,37 +808,38 @@ impl ProviderRegistry {
         }
     }
 
-    pub fn save_thought_signature(
-        &self,
-        provider: &ProviderId,
-        model: &ModelId,
-        call_id: &str,
-        signature: String,
-    ) {
-        if !call_id.is_empty() && !signature.is_empty() {
-            lock(&self.thought_signatures)
-                .insert(gemini_signature_key(provider, model, call_id), signature);
+    pub fn save_thought_signature(&self, scope: SignatureScope, call_id: &str, signature: String) {
+        if !signature.is_empty() {
+            lock(&self.thought_signatures).insert(scope, call_id.to_owned(), signature);
         }
     }
 
     #[must_use]
     pub fn collect_thought_signatures(
         &self,
-        provider: &ProviderId,
-        model: &ModelId,
+        scope: SignatureScope,
         messages: &[CanonicalMessage],
     ) -> HashMap<String, String> {
-        collect_signatures_for(&lock(&self.thought_signatures), provider, model, messages)
+        collect_signatures_for(&lock(&self.thought_signatures), scope, messages)
     }
 
-    pub fn save_anthropic_thinking(&self, call_id: String, blocks: Vec<CanonicalPart>) {
+    pub fn save_anthropic_thinking(
+        &self,
+        scope: SignatureScope,
+        call_id: String,
+        blocks: Vec<CanonicalPart>,
+    ) {
         if !blocks.is_empty() {
-            lock(&self.anthropic_thinking).insert(call_id, blocks);
+            lock(&self.anthropic_thinking).insert(scope, call_id, blocks);
         }
     }
 
-    pub fn restore_anthropic_thinking(&self, messages: &mut [CanonicalMessage]) {
-        restore_thinking_into(&lock(&self.anthropic_thinking), messages);
+    pub fn restore_anthropic_thinking(
+        &self,
+        scope: SignatureScope,
+        messages: &mut [CanonicalMessage],
+    ) {
+        restore_thinking_into(&lock(&self.anthropic_thinking), scope, messages);
     }
 }
 
@@ -884,8 +902,8 @@ pub fn provider_instance_dir(state_root: &Path, id: &ProviderId) -> PathBuf {
     state_root.join("providers").join(id.as_str())
 }
 
-/// Key of [`launch_revision`], random per gateway process.
-static LAUNCH_REVISION_KEY: LazyLock<RandomState> = LazyLock::new(RandomState::new);
+/// Random process-local key for opaque provider revisions and signature scopes.
+static PROCESS_HASH_KEY: LazyLock<RandomState> = LazyLock::new(RandomState::new);
 
 /// Opaque revision of the settings that decide which account `profile` signs in to and how
 /// its CLI is reached (driver, command, arguments, credential source, endpoint, data
@@ -893,11 +911,12 @@ static LAUNCH_REVISION_KEY: LazyLock<RandomState> = LazyLock::new(RandomState::n
 /// a change without learning the command line or proxy behind it.
 #[must_use]
 pub fn launch_revision(profile: &ProviderProfileConfig, proxy: Option<&ProxyUrl>) -> String {
-    let revision = LAUNCH_REVISION_KEY.hash_one((
+    let revision = PROCESS_HASH_KEY.hash_one((
         profile.driver,
         &profile.command,
         &profile.command_args,
         profile.auth.summary_label(),
+        profile.force_direct_proxy,
         &profile.endpoint,
         proxy,
         &profile.data_dir,
@@ -988,6 +1007,25 @@ mod tests {
         assert_ne!(direct, proxied, "a proxy-only edit changes the revision");
         assert_eq!(direct, launch_revision(&profile, None));
         assert!(!proxied.contains("secret") && !proxied.contains("10.0.0.1"));
+    }
+
+    #[test]
+    fn signed_history_is_bound_to_the_resolved_account_endpoint_and_model() {
+        let reg = registry_with("gemini");
+        let (mut provider, _) = reg.resolve(&RouteHints::default()).unwrap();
+        let model = ModelId::try_new("gemini-4-carbon").unwrap();
+        provider.api_key = Some("first-test-account".into());
+        let first = provider.signature_scope(&model);
+        assert_eq!(provider.clone().signature_scope(&model), first);
+        assert_ne!(
+            provider.signature_scope(&ModelId::fallback_primary()),
+            first
+        );
+        provider.api_key = Some("second-test-account".into());
+        let second = provider.signature_scope(&model);
+        assert_ne!(second, first);
+        provider.profile.endpoint = Some("https://example.test".into());
+        assert_ne!(provider.signature_scope(&model), second);
     }
 
     #[test]

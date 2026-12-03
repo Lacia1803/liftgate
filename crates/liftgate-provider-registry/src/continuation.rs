@@ -8,10 +8,10 @@ use liftgate_types::canonical::{
     CanonicalMessage, CanonicalPart, CanonicalRole, CanonicalToolSpec, ProtocolDeveloperSlot,
 };
 use liftgate_types::harness_prompt::DetectedHarness;
-use liftgate_types::{config::ModelId, provider::ProviderId};
 use serde::{Deserialize, Serialize};
 
 use crate::persist::read_json_lenient;
+use crate::registry::SignatureScope;
 
 /// Continuations kept in memory.
 pub const MAX_CACHED_CONTINUATIONS: usize = 256;
@@ -253,61 +253,56 @@ pub fn lookup_by_call_id_or_stem<'a, V>(
 /// Bounded FIFO map keyed by provider tool-call id.
 #[derive(Debug)]
 pub(crate) struct CallIdCache<V> {
-    order: VecDeque<String>,
-    by_call_id: HashMap<String, V>,
+    order: VecDeque<(SignatureScope, String)>,
+    scopes: HashMap<SignatureScope, HashMap<String, V>>,
 }
 
 impl<V> Default for CallIdCache<V> {
     fn default() -> Self {
         Self {
             order: VecDeque::new(),
-            by_call_id: HashMap::new(),
+            scopes: HashMap::new(),
         }
     }
 }
 
 impl<V> CallIdCache<V> {
-    pub(crate) fn insert(&mut self, call_id: String, value: V) {
+    pub(crate) fn insert(&mut self, scope: SignatureScope, call_id: String, value: V) {
         if call_id.is_empty() {
             return;
         }
-        if !self.by_call_id.contains_key(&call_id) {
-            if self.order.len() >= MAX_CACHED_THOUGHT_SIGNATURES
-                && let Some(evicted) = self.order.pop_front()
-            {
-                self.by_call_id.remove(&evicted);
-            }
-            self.order.push_back(call_id.clone());
+        if let Some(existing) = self
+            .scopes
+            .get_mut(&scope)
+            .and_then(|calls| calls.get_mut(&call_id))
+        {
+            *existing = value;
+            return;
         }
-        self.by_call_id.insert(call_id, value);
+        if self.order.len() >= MAX_CACHED_THOUGHT_SIGNATURES
+            && let Some((old_scope, oldest)) = self.order.pop_front()
+            && let Some(calls) = self.scopes.get_mut(&old_scope)
+        {
+            calls.remove(&oldest);
+            if calls.is_empty() {
+                self.scopes.remove(&old_scope);
+            }
+        }
+        self.order.push_back((scope, call_id.clone()));
+        self.scopes.entry(scope).or_default().insert(call_id, value);
     }
 
-    pub(crate) fn lookup(&self, call_id: &str) -> Option<&V> {
-        lookup_by_call_id_or_stem(&self.by_call_id, call_id)
+    fn lookup(&self, scope: SignatureScope, call_id: &str) -> Option<&V> {
+        lookup_by_call_id_or_stem(self.scopes.get(&scope)?, call_id)
     }
 }
 
-/// Gemini signatures from native tool calls, scoped to the issuing instance and model.
 pub(crate) type ThoughtSignatureCache = CallIdCache<String>;
-
-pub(crate) fn gemini_signature_key(
-    provider: &ProviderId,
-    model: &ModelId,
-    call_id: &str,
-) -> String {
-    format!(
-        "{}/{}\0{}",
-        provider.as_str(),
-        model.as_str(),
-        normalize_tool_call_stem(call_id)
-    )
-}
 
 /// Collects the cached signature of every tool call in `messages`.
 pub(crate) fn collect_signatures_for(
     cache: &ThoughtSignatureCache,
-    provider: &ProviderId,
-    model: &ModelId,
+    scope: SignatureScope,
     messages: &[CanonicalMessage],
 ) -> HashMap<String, String> {
     messages
@@ -315,8 +310,7 @@ pub(crate) fn collect_signatures_for(
         .flat_map(|msg| msg.parts.iter())
         .filter_map(|part| match part {
             CanonicalPart::ToolCall { call_id, .. } => cache
-                .by_call_id
-                .get(&gemini_signature_key(provider, model, call_id))
+                .lookup(scope, call_id)
                 .map(|sig| (call_id.clone(), sig.clone())),
             _ => None,
         })
@@ -329,6 +323,7 @@ pub(crate) type AnthropicThinkingCache = CallIdCache<Vec<CanonicalPart>>;
 /// Re-inserts cached signed thinking ahead of assistant tool calls that lost it.
 pub(crate) fn restore_thinking_into(
     cache: &AnthropicThinkingCache,
+    scope: SignatureScope,
     messages: &mut [CanonicalMessage],
 ) {
     for msg in messages
@@ -345,7 +340,7 @@ pub(crate) fn restore_thinking_into(
             continue;
         }
         let found = msg.parts.iter().find_map(|p| match p {
-            CanonicalPart::ToolCall { call_id, .. } => cache.lookup(call_id).cloned(),
+            CanonicalPart::ToolCall { call_id, .. } => cache.lookup(scope, call_id).cloned(),
             _ => None,
         });
         if let Some(mut blocks) = found {
@@ -389,20 +384,23 @@ mod tests {
     #[test]
     fn thought_signatures_match_across_harness_prefix_rewrites() {
         let mut cache = ThoughtSignatureCache::default();
-        let provider = ProviderId::gemini();
-        let model = ModelId::try_new("gemini-4-carbon").unwrap();
-        cache.insert(
-            gemini_signature_key(&provider, &model, "call_xyz"),
-            "sig".to_owned(),
-        );
+        let scope = SignatureScope(1);
+        cache.insert(scope, "call_xyz".to_owned(), "prefixed".to_owned());
         let msgs = vec![CanonicalMessage {
             role: CanonicalRole::Assistant,
             parts: vec![call("toolu_xyz")],
         }];
-        let other = ProviderId::try_new("gemini-other").unwrap();
-        assert!(collect_signatures_for(&cache, &other, &model, &msgs).is_empty());
-        let found = collect_signatures_for(&cache, &provider, &model, &msgs);
-        assert_eq!(found.get("toolu_xyz").map(String::as_str), Some("sig"));
+        assert!(collect_signatures_for(&cache, SignatureScope(2), &msgs).is_empty());
+        assert_eq!(
+            cache.lookup(scope, "toolu_xyz").map(String::as_str),
+            Some("prefixed")
+        );
+        cache.insert(scope, "xyz".to_owned(), "bare".to_owned());
+        assert_eq!(
+            cache.lookup(scope, "call_xyz").map(String::as_str),
+            Some("prefixed")
+        );
+        assert_eq!(cache.lookup(scope, "xyz").map(String::as_str), Some("bare"));
     }
 
     #[test]

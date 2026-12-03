@@ -208,6 +208,8 @@ impl<B: ManagedAgyBackend, E> AgyBackendPool<B, E> {
             && data_dir.is_none()
             && profile.command.is_none()
             && profile.command_args.is_empty()
+            && profile.proxy.is_none()
+            && !profile.force_direct_proxy
         {
             return Ok(Arc::clone(&self.default_backend));
         }
@@ -444,6 +446,42 @@ mod tests {
                 .await
                 .expect("expected backend shutdown to be invoked");
         }
+    }
+
+    #[tokio::test]
+    async fn builtin_proxy_overrides_use_a_worker_with_the_requested_route() {
+        let (default, _, _) = ShutdownTrackingBackend::new("default");
+        let pool = AgyBackendPool::with_factory(
+            default,
+            Arc::new(|_, _, proxy| {
+                let tag = if proxy.is_some() { "proxied" } else { "direct" };
+                Box::pin(async move { Ok::<_, String>(ShutdownTrackingBackend::new(tag).0) })
+            }),
+        );
+        let mut profile =
+            ProviderProfileConfig::builtin(ProviderId::agy(), ProviderDriverKind::AgyAcp);
+        let inherited = ProxyUrl::try_new("http://127.0.0.1:3128").unwrap();
+        assert_eq!(
+            pool.resolve(&profile, None, Some(&inherited))
+                .await
+                .unwrap()
+                .tag,
+            "default"
+        );
+        profile.proxy = Some(inherited);
+        assert_eq!(
+            pool.resolve(&profile, None, profile.proxy.as_ref())
+                .await
+                .unwrap()
+                .tag,
+            "proxied"
+        );
+        profile.proxy = None;
+        profile.force_direct_proxy = true;
+        assert_eq!(
+            pool.resolve(&profile, None, None).await.unwrap().tag,
+            "direct"
+        );
     }
 
     #[tokio::test]

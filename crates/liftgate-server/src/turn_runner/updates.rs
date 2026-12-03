@@ -608,6 +608,7 @@ pub(super) fn upgrade_acp_error(err: AcpError, model: &ModelId) -> AcpError {
         | AcpError::UpstreamAgentTerminated { .. }
         | AcpError::CorruptedToolCallStream { .. }
         | AcpError::UnclosedToolCallStream { .. }
+        | AcpError::LocalContinuationLimit { .. }
         | AcpError::EmptyUpstreamResponse { .. }
         | AcpError::Cancelled
         | AcpError::ContextLengthExceeded { .. } => err,

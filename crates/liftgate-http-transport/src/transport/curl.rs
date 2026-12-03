@@ -187,9 +187,7 @@ pub(super) async fn open_curl_sse(req: HttpRequestSpec) -> Result<HttpSseStream,
         Ok(Err(err)) => {
             let mut err_buf = String::new();
             if let Some(ref mut se) = stderr {
-                let _ = tokio::io::AsyncReadExt::take(se, 16 * 1024)
-                    .read_to_string(&mut err_buf)
-                    .await;
+                let _ = timeout_at(deadline, se.take(16 * 1024).read_to_string(&mut err_buf)).await;
             }
             if !err_buf.trim().is_empty() {
                 return Err(PlatformApiError::Transport {
@@ -209,9 +207,8 @@ pub(super) async fn open_curl_sse(req: HttpRequestSpec) -> Result<HttpSseStream,
     if !(200..300).contains(&headers.status) {
         let mut err_headers = headers;
         err_headers.chunked = false;
-        let err_read_limit = Duration::from_secs(10).min(req.total_timeout);
-        let err_body = timeout(
-            err_read_limit,
+        let err_body = timeout_at(
+            deadline.min(Instant::now() + Duration::from_secs(10)),
             read_http_body_bounded(&mut reader, &err_headers, MAX_ERROR_BODY_BYTES),
         )
         .await

@@ -562,29 +562,8 @@ pub(super) fn record_local_mcp_reply(
     kind: LocalReplyKind,
     started_ms: u64,
 ) {
-    let (route, status, error_kind) = match kind {
-        LocalReplyKind::Search | LocalReplyKind::SpillRead if reply.is_error => (
-            if matches!(kind, LocalReplyKind::Search) {
-                ToolCallRoute::ZeroRttSearch
-            } else {
-                ToolCallRoute::ZeroRttSpillRead
-            },
-            ToolCallStatus::Error,
-            Some(ToolCallErrorKind::ToolError),
-        ),
-        LocalReplyKind::Search => (ToolCallRoute::ZeroRttSearch, ToolCallStatus::Ok, None),
-        LocalReplyKind::SpillRead => (ToolCallRoute::ZeroRttSpillRead, ToolCallStatus::Ok, None),
-        LocalReplyKind::PreflightError => (
-            ToolCallRoute::ZeroRttPreflight,
-            ToolCallStatus::PreflightRejected,
-            Some(ToolCallErrorKind::PreflightRejected),
-        ),
-        LocalReplyKind::DisabledTool => (
-            ToolCallRoute::ZeroRttPreflight,
-            ToolCallStatus::PreflightRejected,
-            Some(ToolCallErrorKind::DisabledTool),
-        ),
-    };
+    let (route, status, error_kind) =
+        crate::tool_calls::local_reply_classification(kind, reply.is_error);
     task_guard.record_local_tool_call(
         local_tool_start(route, wire_mcp_name, wire_arguments),
         ToolCallOutcome::local(mcp_reply_text(reply), status, error_kind),

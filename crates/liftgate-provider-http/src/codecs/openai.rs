@@ -69,7 +69,7 @@ pub(super) fn build_openai_responses_request(
                     call_id,
                     name,
                     arguments,
-                    is_custom,
+                    ..
                 } => {
                     flush_msg_parts(&mut msg_parts, &mut items);
                     // Only emit proprietary `custom_tool_call` items when the outbound tool spec
@@ -86,7 +86,7 @@ pub(super) fn build_openai_responses_request(
                             "input": arguments,
                         }));
                     } else {
-                        let fn_args = ensure_json_function_arguments(name, arguments, *is_custom);
+                        let fn_args = ensure_json_function_arguments(name, arguments);
                         items.push(json!({
                             "type": "function_call",
                             "call_id": call_id,
@@ -280,14 +280,7 @@ fn uses_turn_scoped_instructions(model: &str) -> bool {
         .is_some_and(|version| version >= (6, 2))
 }
 
-fn ensure_json_function_arguments(name: &str, raw: &str, is_custom: bool) -> String {
-    if !is_custom
-        && serde_json::from_str::<Value>(raw)
-            .ok()
-            .is_some_and(|v| v.is_object())
-    {
-        return raw.to_owned();
-    }
+fn ensure_json_function_arguments(name: &str, raw: &str) -> String {
     if serde_json::from_str::<Value>(raw)
         .ok()
         .is_some_and(|v| v.is_object())
@@ -308,11 +301,10 @@ fn ensure_json_function_arguments(name: &str, raw: &str, is_custom: bool) -> Str
 
 #[derive(Default)]
 struct PendingOpenAiItem {
-    pub(super) call_id: String,
-    pub(super) name: String,
-    pub(super) is_custom: bool,
+    call_id: String,
+    name: String,
+    is_custom: bool,
     args_buf: String,
-    pub(super) emitted: bool,
 }
 
 pub(super) async fn decode_openai_sse(
@@ -321,9 +313,10 @@ pub(super) async fn decode_openai_sse(
 ) -> Result<(), PlatformApiError> {
     let mut items_by_id: HashMap<String, PendingOpenAiItem> = HashMap::new();
     let mut saw_tool_call = false;
-    let mut completed = false;
-
-    while let Some(frame_res) = rx.recv().await {
+    let stop_reason = loop {
+        let Some(frame_res) = rx.recv().await else {
+            break None;
+        };
         let frame = frame_res?;
         let data = frame.data.trim();
         if data.is_empty() || data == "[DONE]" {
@@ -385,7 +378,6 @@ pub(super) async fn decode_openai_sse(
                                 name,
                                 is_custom: item_type == "custom_tool_call",
                                 args_buf: String::new(),
-                                emitted: false,
                             },
                         );
                     }
@@ -396,6 +388,14 @@ pub(super) async fn decode_openai_sse(
                     && let Some(delta) = val.get("delta").and_then(Value::as_str)
                     && let Some(entry) = items_by_id.get_mut(item_id)
                 {
+                    if entry.args_buf.len().saturating_add(delta.len())
+                        > crate::sse::MAX_SSE_FRAME_BYTES
+                    {
+                        return Err(PlatformApiError::Protocol {
+                            message: "OpenAI streamed tool arguments exceed the SSE size limit"
+                                .to_owned(),
+                        });
+                    }
                     entry.args_buf.push_str(delta);
                 }
             }
@@ -421,15 +421,13 @@ pub(super) async fn decode_openai_sse(
                                 .and_then(Value::as_str)
                                 .unwrap_or("")
                                 .to_owned();
+                            let pending = items_by_id.remove(item_id);
                             let args = item
                                 .get(if is_custom { "input" } else { "arguments" })
                                 .and_then(Value::as_str)
                                 .map(str::to_owned)
-                                .or_else(|| items_by_id.get(item_id).map(|e| e.args_buf.clone()))
+                                .or_else(|| pending.map(|e| e.args_buf))
                                 .unwrap_or_else(|| "{}".to_owned());
-                            if let Some(entry) = items_by_id.get_mut(item_id) {
-                                entry.emitted = true;
-                            }
                             saw_tool_call = true;
                             let _ = tx
                                 .send(Ok(NativeStreamEvent::ToolCall {
@@ -501,11 +499,7 @@ pub(super) async fn decode_openai_sse(
                     "end_turn"
                 }
                 .to_owned();
-                let _ = tx
-                    .send(Ok(NativeStreamEvent::Completed { stop_reason }))
-                    .await;
-                completed = true;
-                break;
+                break Some(stop_reason);
             }
             "response.failed" | "error" => {
                 let err_obj = val
@@ -539,9 +533,9 @@ pub(super) async fn decode_openai_sse(
             }
             _ => {}
         }
-    }
+    };
 
-    if let Some(pending) = items_by_id.values().find(|p| !p.emitted) {
+    if let Some(pending) = items_by_id.values().next() {
         return Err(PlatformApiError::Protocol {
             message: format!(
                 "OpenAI SSE stream closed with unfinished {} `{}` ({})",
@@ -556,10 +550,11 @@ pub(super) async fn decode_openai_sse(
         });
     }
 
-    if !completed {
-        return Err(PlatformApiError::Protocol {
-            message: "OpenAI SSE stream ended before terminal response.completed event".to_owned(),
-        });
-    }
+    let stop_reason = stop_reason.ok_or_else(|| PlatformApiError::Protocol {
+        message: "OpenAI SSE stream ended before terminal response.completed event".to_owned(),
+    })?;
+    let _ = tx
+        .send(Ok(NativeStreamEvent::Completed { stop_reason }))
+        .await;
     Ok(())
 }

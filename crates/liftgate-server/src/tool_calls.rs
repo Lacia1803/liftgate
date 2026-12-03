@@ -15,7 +15,7 @@ pub use liftgate_tool_failures::{
     reports_apply_patch_failure, reports_command_launch_or_rejection, reports_script_failure,
     reports_silent_orchestrator_subprocess_error,
 };
-use liftgate_tool_virtualizer::strip_call_prefix;
+use liftgate_tool_virtualizer::{LocalReplyKind, strip_call_prefix};
 use liftgate_types::{
     canonical::{CanonicalMessage, CanonicalPart, CanonicalRole},
     session_key::{scrub_terminal_control_noise, strip_billing_noise, truncate_head_tail_lines},
@@ -24,6 +24,38 @@ use liftgate_types::{
         ToolCallTelemetrySummary, ToolCallsResponse, ToolOutputBlock,
     },
 };
+
+/// Telemetry for tools answered by the gateway, shared by native HTTP and ACP.
+pub(crate) fn local_reply_classification(
+    kind: LocalReplyKind,
+    is_error: bool,
+) -> (ToolCallRoute, ToolCallStatus, Option<ToolCallErrorKind>) {
+    let route = match kind {
+        LocalReplyKind::Search => ToolCallRoute::ZeroRttSearch,
+        LocalReplyKind::SpillRead => ToolCallRoute::ZeroRttSpillRead,
+        LocalReplyKind::PreflightError | LocalReplyKind::DisabledTool => {
+            let reason = if kind == LocalReplyKind::DisabledTool {
+                ToolCallErrorKind::DisabledTool
+            } else {
+                ToolCallErrorKind::PreflightRejected
+            };
+            return (
+                ToolCallRoute::ZeroRttPreflight,
+                ToolCallStatus::PreflightRejected,
+                Some(reason),
+            );
+        }
+    };
+    if is_error {
+        (
+            route,
+            ToolCallStatus::Error,
+            Some(ToolCallErrorKind::ToolError),
+        )
+    } else {
+        (route, ToolCallStatus::Ok, None)
+    }
+}
 
 /// Default number of retained tool calls.
 pub const DEFAULT_MAX_TOOL_CALL_RECORDS: usize = 2_000;
