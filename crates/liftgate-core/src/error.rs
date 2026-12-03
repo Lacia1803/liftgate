@@ -7,6 +7,7 @@ use liftgate_server::{error::AcpError, platform::SessionCwdError};
 use liftgate_types::config::AutoUpdateTarget;
 use liftgate_types::error::{ValidationError, format_error_chain};
 use liftgate_types::provider::ProviderIdError;
+use liftgate_types::route::RouteIdError;
 use thiserror::Error;
 
 /// Structured validation failure for self-upgrade CLI arguments.
@@ -336,6 +337,19 @@ pub enum CliError {
         #[source]
         source: ProviderIdError,
     },
+
+    #[error("invalid route id `{raw}`")]
+    InvalidRouteId {
+        raw: String,
+        #[source]
+        source: RouteIdError,
+    },
+
+    #[error("invalid route argument: {message}")]
+    InvalidRouteArgument { message: String },
+
+    #[error("clearing route cooldowns requires a running gateway (cooldowns are held in memory)")]
+    RouteCooldownRequiresGateway,
 
     #[error("unknown provider driver `{raw}`")]
     UnknownProviderDriver { raw: String },
@@ -717,13 +731,36 @@ pub fn recovery_hint_for_error(err: &CliError, bin: &str) -> Option<String> {
         CliError::InvalidProviderId { .. } => Some(format!(
             "Run `{bin} provider` to list providers; ids are lowercase letters, digits, `-` and `_`."
         )),
+        CliError::InvalidRouteId { .. } => Some(format!(
+            "Run `{bin} route` to list routes; route ids are lowercase letters, digits, `-` and `_` (optional `route:` prefix)."
+        )),
+        CliError::RouteCooldownRequiresGateway => Some(format!(
+            "Start the gateway first with `{bin} start`, or select a remote gateway with `{bin} remote`."
+        )),
         CliError::ProviderRegistry { source } => Some(match source {
             ProviderRegistryError::UnknownProvider { .. }
             | ProviderRegistryError::InvalidRouteSpec { .. } => format!(
                 "Run `{bin} provider` to list providers, or `{bin} provider add <id> --driver ...` to register one."
             ),
+            ProviderRegistryError::UnknownRoute { .. } => {
+                "Check `routes.json` or configure the route before selecting `route:<id>`."
+                    .to_owned()
+            }
             ProviderRegistryError::ProviderDisabled { provider_id } => {
                 format!("Enable it first: `{bin} provider enable {provider_id}`.")
+            }
+            ProviderRegistryError::RouteDisabled { route_id } => {
+                format!("Enable route `{route_id}` before routing requests through it.")
+            }
+            ProviderRegistryError::NoEligibleRouteMember { route_id } => format!(
+                "Ensure at least one member provider of route `{route_id}` is enabled and configured."
+            ),
+            ProviderRegistryError::FallbackNotAllowed { .. } => {
+                "Update the route's `fallback_on` policy if automatic fallback is desired for this failure."
+                    .to_owned()
+            }
+            ProviderRegistryError::InvalidRouteConfig { .. } => {
+                "Provide a valid route id and at least one configured member provider.".to_owned()
             }
             ProviderRegistryError::ActiveProviderCannotBeDisabled { .. } => {
                 format!("Switch the default first: `{bin} provider use <other-id>`.")

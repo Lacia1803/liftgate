@@ -6,7 +6,9 @@
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 
+use liftgate_types::config::ModelId;
 use liftgate_types::provider::{OptimizationPolicy, ProviderId};
+use liftgate_types::route::RouteId;
 use serde::{Deserialize, Serialize};
 
 use crate::persist::read_json_lenient;
@@ -18,13 +20,26 @@ pub const SESSION_AFFINITY_TTL_SECS: u64 = 7 * 24 * 60 * 60;
 /// Longest accepted affinity key, prefix included.
 const MAX_AFFINITY_KEY_BYTES: usize = 320;
 
-/// Persisted `(ProviderId, OptimizationPolicy)` binding for a caller session key.
+/// Persisted provider/route/model binding for a caller session key.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct SessionAffinityEntry {
     key: String,
     provider_id: ProviderId,
     optimization: OptimizationPolicy,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    route_id: Option<RouteId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    model: Option<ModelId>,
     updated_at_secs: u64,
+}
+
+/// Live session affinity binding returned by [`SessionAffinityStore::lookup`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SessionAffinityBinding {
+    pub(crate) provider_id: ProviderId,
+    pub(crate) optimization: OptimizationPolicy,
+    pub(crate) route_id: Option<RouteId>,
+    pub(crate) model: Option<ModelId>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -63,7 +78,7 @@ impl SessionAffinityStore {
     }
 
     /// Returns the first live pin among `keys` (refreshing its LRU position and TTL).
-    pub(crate) fn lookup(&mut self, keys: &[String]) -> Option<(ProviderId, OptimizationPolicy)> {
+    pub(crate) fn lookup(&mut self, keys: &[String]) -> Option<SessionAffinityBinding> {
         let now = unix_now_secs();
         for key in keys {
             let expired = self
@@ -77,7 +92,12 @@ impl SessionAffinityStore {
             }
             if let Some(entry) = self.entries.get_mut(key) {
                 entry.updated_at_secs = now;
-                let out = (entry.provider_id.clone(), entry.optimization.clone());
+                let out = SessionAffinityBinding {
+                    provider_id: entry.provider_id.clone(),
+                    optimization: entry.optimization.clone(),
+                    route_id: entry.route_id.clone(),
+                    model: entry.model.clone(),
+                };
                 self.order.retain(|k| k != key);
                 self.order.push_back(key.clone());
                 return Some(out);
@@ -92,6 +112,8 @@ impl SessionAffinityStore {
         keys: &[String],
         provider_id: &ProviderId,
         optimization: &OptimizationPolicy,
+        route_id: Option<&RouteId>,
+        model: Option<&ModelId>,
         overwrite_existing: bool,
     ) -> Option<(PathBuf, StoredSessionAffinityFile)> {
         let now = unix_now_secs();
@@ -105,13 +127,18 @@ impl SessionAffinityStore {
                 continue;
             }
             let changed = self.entries.get(key).is_none_or(|prev| {
-                &prev.provider_id != provider_id || &prev.optimization != optimization
+                &prev.provider_id != provider_id
+                    || &prev.optimization != optimization
+                    || prev.route_id.as_ref() != route_id
+                    || prev.model.as_ref() != model
             });
             self.insert_in_memory(
                 SessionAffinityEntry {
                     key: key.clone(),
                     provider_id: provider_id.clone(),
                     optimization: optimization.clone(),
+                    route_id: route_id.cloned(),
+                    model: model.cloned(),
                     updated_at_secs: now,
                 },
                 overwrite_existing,
@@ -174,24 +201,78 @@ mod tests {
         let mut store = SessionAffinityStore::default();
         let keys = vec!["sess:id:abcd".to_owned()];
         let opt = OptimizationPolicy::optimized();
+        let route_id = RouteId::try_new("coding").unwrap();
+        let model = ModelId::try_new("gpt-5.4").unwrap();
         assert!(store.lookup(&keys).is_none());
-        store.bind_keys(&keys, &ProviderId::openai(), &opt, false);
-        store.bind_keys(&keys, &ProviderId::anthropic(), &opt, false);
-        assert_eq!(
-            store.lookup(&keys).map(|(id, _)| id),
-            Some(ProviderId::openai())
+        store.bind_keys(
+            &keys,
+            &ProviderId::openai(),
+            &opt,
+            Some(&route_id),
+            Some(&model),
+            false,
         );
-        store.bind_keys(&keys, &ProviderId::anthropic(), &opt, true);
+        store.bind_keys(&keys, &ProviderId::anthropic(), &opt, None, None, false);
         assert_eq!(
-            store.lookup(&keys).map(|(id, _)| id),
+            store.lookup(&keys),
+            Some(SessionAffinityBinding {
+                provider_id: ProviderId::openai(),
+                optimization: opt.clone(),
+                route_id: Some(route_id),
+                model: Some(model),
+            })
+        );
+        store.bind_keys(&keys, &ProviderId::anthropic(), &opt, None, None, true);
+        assert_eq!(
+            store.lookup(&keys).map(|b| b.provider_id),
             Some(ProviderId::anthropic())
         );
 
         for i in 0..(MAX_SESSION_AFFINITY_ENTRIES + 10) {
-            store.bind_keys(&[format!("k{i}")], &ProviderId::agy(), &opt, false);
+            store.bind_keys(
+                &[format!("k{i}")],
+                &ProviderId::agy(),
+                &opt,
+                None,
+                None,
+                false,
+            );
         }
         assert_eq!(store.entries.len(), MAX_SESSION_AFFINITY_ENTRIES);
         assert_eq!(store.order.len(), MAX_SESSION_AFFINITY_ENTRIES);
+    }
+
+    #[test]
+    fn legacy_affinity_file_without_route_or_model_loads_cleanly() {
+        let dir = std::env::temp_dir().join(format!("lg-affinity-legacy-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("session-affinity.json");
+        let now = unix_now_secs();
+        let opt_json = serde_json::to_string(&OptimizationPolicy::optimized()).unwrap();
+        let legacy_json = format!(
+            r#"{{
+                "entries": [
+                    {{
+                        "key": "sess:id:legacy-1",
+                        "provider_id": "openai",
+                        "optimization": {opt_json},
+                        "updated_at_secs": {now}
+                    }}
+                ]
+            }}"#
+        );
+        std::fs::write(&path, legacy_json).unwrap();
+
+        let mut store = SessionAffinityStore::load_from_path(path);
+        let binding = store
+            .lookup(&["sess:id:legacy-1".to_owned()])
+            .expect("legacy entry should load");
+        assert_eq!(binding.provider_id, ProviderId::openai());
+        assert_eq!(binding.optimization, OptimizationPolicy::optimized());
+        assert_eq!(binding.route_id, None);
+        assert_eq!(binding.model, None);
+
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

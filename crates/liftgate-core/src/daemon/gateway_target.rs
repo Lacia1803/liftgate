@@ -92,6 +92,7 @@ pub fn resolve_session_route_spec(
         }
         (None, Some(opt)) => Some(ProviderRouteSpec {
             provider: None,
+            route: None,
             optimization: Some(opt),
         }),
         (None, None) => None,

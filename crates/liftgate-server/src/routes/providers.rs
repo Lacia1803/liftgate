@@ -465,7 +465,9 @@ pub(super) fn invalid_provider_id_response() -> Response {
 }
 
 /// Maps a registry failure to a stable JSON error envelope; the cause chain goes to the log.
-fn registry_error_response(err: liftgate_provider_registry::ProviderRegistryError) -> Response {
+pub(super) fn registry_error_response(
+    err: liftgate_provider_registry::ProviderRegistryError,
+) -> Response {
     tracing::warn!(error = ?err, "provider registry update failed");
     GatewayError::from(err).into_openai_response()
 }

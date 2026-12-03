@@ -224,6 +224,15 @@ pub struct GatewayTelemetrySnapshot {
     pub optimization_policy: OptimizationPolicy,
     #[serde(default)]
     pub providers: Vec<ProviderTelemetrySummary>,
+    /// Configured model orchestration routes (`routes.json`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub routes: Vec<crate::route::RouteConfig>,
+    /// Active passive cooldowns on route members.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub route_cooldowns: Vec<crate::route::RouteCooldownSnapshot>,
+    /// Recent route fallback events (newest first, bounded).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub route_fallbacks: Vec<crate::route::RouteFallbackEvent>,
     #[serde(default)]
     pub vision_offload_enabled: bool,
     #[serde(default = "default_true")]

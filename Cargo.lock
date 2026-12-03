@@ -1077,6 +1077,7 @@ dependencies = [
 name = "liftgate-provider-registry"
 version = "0.3.16"
 dependencies = [
+ "liftgate-route-orchestrator",
  "liftgate-types",
  "serde",
  "serde_json",
@@ -1097,6 +1098,14 @@ dependencies = [
  "tokio",
  "tokio-stream",
  "tokio-util",
+]
+
+[[package]]
+name = "liftgate-route-orchestrator"
+version = "0.3.16"
+dependencies = [
+ "liftgate-types",
+ "thiserror",
 ]
 
 [[package]]

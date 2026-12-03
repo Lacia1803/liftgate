@@ -5,7 +5,11 @@ use std::time::Duration;
 pub use liftgate_harness::DiscoveredModel;
 use liftgate_server::provider_runtime::ProviderProbeReport;
 use liftgate_server::routes::ADMIN_SHUTDOWN_HEADER;
-use liftgate_types::{config::GatewayEndpoint, telemetry::GatewayTelemetrySnapshot};
+use liftgate_types::{
+    config::GatewayEndpoint,
+    route::{RouteConfig, RouteCooldownSnapshot, RouteFallbackEvent},
+    telemetry::GatewayTelemetrySnapshot,
+};
 use serde::Deserialize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -26,6 +30,26 @@ pub struct ProviderProbeFailure {
     pub kind: String,
     #[serde(default)]
     pub error: String,
+}
+
+/// Response body of `GET /api/telemetry/routes`.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct GatewayRoutesResponse {
+    pub routes: Vec<RouteConfig>,
+    #[serde(default)]
+    pub cooldowns: Vec<RouteCooldownSnapshot>,
+    #[serde(default)]
+    pub recent_fallbacks: Vec<RouteFallbackEvent>,
+}
+
+/// Response body of `GET /api/telemetry/routes/{route_id}`.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct GatewayRouteDetailResponse {
+    pub route: RouteConfig,
+    #[serde(default)]
+    pub cooldowns: Vec<RouteCooldownSnapshot>,
+    #[serde(default)]
+    pub recent_fallbacks: Vec<RouteFallbackEvent>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -261,6 +285,65 @@ impl GatewayClient {
             &serde_json::json!({ "provider_id": provider_id }),
         )
         .await
+    }
+
+    pub async fn fetch_routes(&self) -> Result<GatewayRoutesResponse, CliError> {
+        let path = "/api/telemetry/routes";
+        let url = format!("{}{path}", self.base_url());
+        let (status, body) = self.authed_request("GET", path, DEFAULT_TIMEOUT).await?;
+        if !(200..300).contains(&status) {
+            return Err(CliError::GatewayHttpStatus {
+                url,
+                status,
+                body: String::from_utf8_lossy(&body).into_owned(),
+            });
+        }
+        serde_json::from_slice(&body).map_err(|source| CliError::GatewayBadJson { url, source })
+    }
+
+    pub async fn fetch_route_detail(
+        &self,
+        route_id: &str,
+    ) -> Result<GatewayRouteDetailResponse, CliError> {
+        let path = format!("/api/telemetry/routes/{route_id}");
+        let url = format!("{}{path}", self.base_url());
+        let (status, body) = self.authed_request("GET", &path, DEFAULT_TIMEOUT).await?;
+        if !(200..300).contains(&status) {
+            return Err(CliError::GatewayHttpStatus {
+                url,
+                status,
+                body: String::from_utf8_lossy(&body).into_owned(),
+            });
+        }
+        serde_json::from_slice(&body).map_err(|source| CliError::GatewayBadJson { url, source })
+    }
+
+    pub async fn clear_route_cooldown(
+        &self,
+        provider_id: &str,
+        model: Option<&str>,
+    ) -> Result<bool, CliError> {
+        #[derive(serde::Deserialize)]
+        struct ClearCooldownResponse {
+            #[serde(default)]
+            ok: bool,
+            #[serde(default)]
+            cleared: Option<bool>,
+        }
+
+        let payload = serde_json::json!({
+            "provider_id": provider_id,
+            "model": model,
+        });
+        let value = self
+            .post_json("/api/telemetry/routes/cooldown/clear", &payload)
+            .await?;
+        let parsed: ClearCooldownResponse =
+            serde_json::from_value(value).map_err(|source| CliError::GatewayBadJson {
+                url: format!("{}/api/telemetry/routes/cooldown/clear", self.base_url()),
+                source,
+            })?;
+        Ok(parsed.cleared.unwrap_or(parsed.ok))
     }
 
     pub async fn set_optimization_policy(

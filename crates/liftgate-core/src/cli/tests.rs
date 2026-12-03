@@ -799,3 +799,116 @@ fn multi_instance_provider_and_agy_login_flags_parse() {
         })) if l.provider.as_deref() == Some("agy-2")
     ));
 }
+
+#[test]
+fn route_subcommands_parse() {
+    let bare = parse_strs(&["lg", "route"]);
+    assert!(matches!(
+        bare.command,
+        Some(Commands::Route(RouteArgs {
+            action: None,
+            json: false
+        }))
+    ));
+
+    let list_json = parse_strs(&["lg", "rt", "ls", "--json"]);
+    assert!(matches!(
+        list_json.command,
+        Some(Commands::Route(RouteArgs {
+            action: Some(RouteCommand::List),
+            json: true
+        }))
+    ));
+
+    let add = parse_strs(&[
+        "lg",
+        "route",
+        "add",
+        "coding",
+        "--strategy",
+        "weighted",
+        "--member",
+        "agy=70",
+        "-m",
+        "openai:gpt-5.4=30",
+        "--fallback",
+        "anthropic",
+        "--fallback-on",
+        "quota_exhausted,rate_limited",
+        "--cooldown",
+        "180",
+        "--opt",
+        "optimized",
+    ]);
+    match add.command {
+        Some(Commands::Route(RouteArgs {
+            action: Some(RouteCommand::Add(args)),
+            ..
+        })) => {
+            assert_eq!(args.id, "coding");
+            assert_eq!(args.strategy, "weighted");
+            assert_eq!(args.members, vec!["agy=70", "openai:gpt-5.4=30"]);
+            assert_eq!(args.fallbacks, vec!["anthropic"]);
+            assert_eq!(args.fallback_on, vec!["quota_exhausted", "rate_limited"]);
+            assert_eq!(args.cooldown, 180);
+            assert_eq!(args.opt.as_deref(), Some("optimized"));
+            assert!(!args.disabled);
+        }
+        other => panic!("expected RouteCommand::Add, got {other:?}"),
+    }
+
+    let show = parse_strs(&["lg", "route", "show", "coding"]);
+    assert!(matches!(
+        show.command,
+        Some(Commands::Route(RouteArgs {
+            action: Some(RouteCommand::Show(RouteIdArg { id })),
+            ..
+        })) if id == "coding"
+    ));
+
+    let enable = parse_strs(&["lg", "route", "enable", "coding"]);
+    assert!(matches!(
+        enable.command,
+        Some(Commands::Route(RouteArgs {
+            action: Some(RouteCommand::Enable(RouteIdArg { id })),
+            ..
+        })) if id == "coding"
+    ));
+
+    let disable = parse_strs(&["lg", "route", "disable", "coding"]);
+    assert!(matches!(
+        disable.command,
+        Some(Commands::Route(RouteArgs {
+            action: Some(RouteCommand::Disable(RouteIdArg { id })),
+            ..
+        })) if id == "coding"
+    ));
+
+    let remove = parse_strs(&["lg", "route", "rm", "coding"]);
+    assert!(matches!(
+        remove.command,
+        Some(Commands::Route(RouteArgs {
+            action: Some(RouteCommand::Remove(RouteIdArg { id })),
+            ..
+        })) if id == "coding"
+    ));
+
+    let clear_cd = parse_strs(&[
+        "lg",
+        "route",
+        "clear-cooldown",
+        "openai",
+        "--model",
+        "gpt-5.4",
+    ]);
+    assert!(matches!(
+        clear_cd.command,
+        Some(Commands::Route(RouteArgs {
+            action: Some(RouteCommand::ClearCooldown(RouteClearCooldownArgs {
+                provider_id,
+                model,
+            })),
+            ..
+        })) if provider_id == "openai" && model.as_deref() == Some("gpt-5.4")
+    ));
+}

@@ -1,13 +1,16 @@
 use super::*;
+use crate::route::{ROUTE_SPEC_PREFIX, RouteId};
 
-/// Parsed `/p/<spec>` route selector: `<provider_id>`, `<provider_id>@<mode>`, or `@<mode>`.
+/// Parsed `/p/<spec>` route selector: `<provider_id>`, `<provider_id>@<mode>`, `route:<id>`,
+/// `route:<id>@<mode>`, or `@<mode>`.
 ///
-/// `@<mode>` keeps the caller's pinned (or active) provider and only overrides the
-/// optimization preset, so `lg cx --opt passthrough` never has to guess the active provider
-/// from a local file that may not describe a remote gateway.
+/// `provider` and `route` are mutually exclusive. `@<mode>` keeps the caller's pinned (or active)
+/// provider and only overrides the optimization preset, so `lg cx --opt passthrough` never has to
+/// guess the active provider from a local file that may not describe a remote gateway.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProviderRouteSpec {
     pub provider: Option<ProviderId>,
+    pub route: Option<RouteId>,
     pub optimization: Option<OptimizationPolicy>,
 }
 
@@ -19,35 +22,48 @@ impl ProviderRouteSpec {
         if trimmed.is_empty() {
             return None;
         }
-        let (prov_part, opt_part) = match trimmed.split_once('@') {
-            Some((prov, opt)) => (prov.trim(), Some(opt.trim())),
+        let (target_part, opt_part) = match trimmed.split_once('@') {
+            Some((target, opt)) => (target.trim(), Some(opt.trim())),
             None => (trimmed, None),
         };
-        let provider = if prov_part.is_empty() {
-            None
+        let (provider, route) = if target_part.is_empty() {
+            (None, None)
+        } else if target_part
+            .split_at_checked(ROUTE_SPEC_PREFIX.len())
+            .is_some_and(|(prefix, _)| prefix.eq_ignore_ascii_case(ROUTE_SPEC_PREFIX))
+        {
+            (None, Some(RouteId::parse_prefixed(target_part)?))
         } else {
-            Some(ProviderId::try_new(prov_part).ok()?)
+            (Some(ProviderId::try_new(target_part).ok()?), None)
         };
         let optimization = match opt_part {
             Some(slug) => Some(OptimizationPolicy::from_slug(slug)?),
             None => None,
         };
-        if provider.is_none() && optimization.is_none() {
+        if provider.is_none() && route.is_none() && optimization.is_none() {
             return None;
         }
         Some(Self {
             provider,
+            route,
             optimization,
         })
     }
 
-    /// Renders the canonical URL-safe form (`openai`, `openai@passthrough`, `@passthrough`).
+    /// Renders the canonical URL-safe form (`openai`, `openai@passthrough`, `route:coding`,
+    /// `route:coding@passthrough`, `@passthrough`).
     #[must_use]
     pub fn to_route_segment(&self) -> String {
-        let prov = self.provider.as_ref().map_or("", ProviderId::as_str);
+        let base = if let Some(route) = &self.route {
+            route.to_prefixed()
+        } else {
+            self.provider
+                .as_ref()
+                .map_or_else(String::new, |p| p.as_str().to_owned())
+        };
         match &self.optimization {
-            Some(policy) => format!("{prov}@{}", policy.mode().as_str()),
-            None => prov.to_owned(),
+            Some(policy) => format!("{base}@{}", policy.mode().as_str()),
+            None => base,
         }
     }
 }
@@ -417,4 +433,80 @@ fn collapse_underscore_runs(raw: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn provider_route_spec_parses_orchestrated_routes_and_modes() {
+        let route_only = ProviderRouteSpec::parse("route:coding").unwrap();
+        assert_eq!(route_only.provider, None);
+        assert_eq!(route_only.route, Some(RouteId::try_new("coding").unwrap()));
+        assert_eq!(route_only.optimization, None);
+        assert_eq!(route_only.to_route_segment(), "route:coding");
+        assert!(parse_route_provider_spec("route:coding").is_none());
+
+        let route_with_opt = ProviderRouteSpec::parse("route:coding@passthrough").unwrap();
+        assert_eq!(route_with_opt.provider, None);
+        assert_eq!(
+            route_with_opt.route,
+            Some(RouteId::try_new("coding").unwrap())
+        );
+        assert_eq!(
+            route_with_opt
+                .optimization
+                .as_ref()
+                .map(OptimizationPolicy::mode),
+            Some(OptimizationMode::Passthrough)
+        );
+        assert_eq!(
+            route_with_opt.to_route_segment(),
+            "route:coding@passthrough"
+        );
+        assert!(parse_route_provider_spec("route:coding@passthrough").is_none());
+
+        let upper_route = ProviderRouteSpec::parse("ROUTE:Fast_1@raw").unwrap();
+        assert_eq!(upper_route.to_route_segment(), "route:fast_1@passthrough");
+    }
+
+    #[test]
+    fn provider_route_spec_preserves_provider_and_opt_only_parsing() {
+        let prov = ProviderRouteSpec::parse("openai").unwrap();
+        assert_eq!(prov.provider, Some(ProviderId::openai()));
+        assert_eq!(prov.route, None);
+        assert_eq!(prov.optimization, None);
+        assert_eq!(prov.to_route_segment(), "openai");
+
+        let opt_only = ProviderRouteSpec::parse("@passthrough").unwrap();
+        assert_eq!(opt_only.provider, None);
+        assert_eq!(opt_only.route, None);
+        assert_eq!(
+            opt_only.optimization.as_ref().map(OptimizationPolicy::mode),
+            Some(OptimizationMode::Passthrough)
+        );
+        assert_eq!(opt_only.to_route_segment(), "@passthrough");
+    }
+
+    #[test]
+    fn provider_route_spec_rejects_invalid_inputs() {
+        for bad in [
+            "",
+            "   ",
+            "@",
+            "route:",
+            "route:@passthrough",
+            "route: coding",
+            "route:-bad",
+            "route:coding@turbo",
+            "openai@turbo",
+            "bad:spec",
+        ] {
+            assert!(
+                ProviderRouteSpec::parse(bad).is_none(),
+                "expected invalid route spec: {bad:?}"
+            );
+        }
+    }
 }

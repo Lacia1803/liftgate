@@ -1,0 +1,15 @@
+[package]
+name = "liftgate-route-orchestrator"
+description = "Pure synchronous model route orchestrator for Liftgate: weighted/priority selection, passive cooldowns, and fallback history"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = []
+
+[dependencies]
+liftgate-types = { workspace = true }
+thiserror = { workspace = true }

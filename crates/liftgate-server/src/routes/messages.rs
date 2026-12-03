@@ -96,7 +96,7 @@ pub(super) async fn handle_anthropic_messages<B: AcpBackend>(
         };
     let conv_anchor =
         compute_conversation_anchor_key(normalized.detected_harness, &normalized.messages);
-    if !is_explicit_override
+    if (!is_explicit_override || resolved_provider.route_id.is_some())
         && body_session_keys.is_empty()
         && conv_anchor.is_some()
         && let Ok((anchored, explicit)) = state

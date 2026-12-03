@@ -197,7 +197,7 @@ pub(super) async fn handle_create_response<B: AcpBackend>(
     drop(raw_body);
     let conv_anchor =
         compute_conversation_anchor_key(normalized.detected_harness, &normalized.messages);
-    if !is_explicit_override
+    if (!is_explicit_override || resolved_provider.route_id.is_some())
         && body_session_keys.is_empty()
         && req.previous_response_id.is_none()
         && conv_anchor.is_some()

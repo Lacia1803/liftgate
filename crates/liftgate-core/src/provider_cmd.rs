@@ -176,21 +176,21 @@ pub enum SecretInput {
 }
 
 /// The gateway the CLI talks to, if any.
-enum GatewayLink {
+pub(crate) enum GatewayLink {
     Local(GatewayClient),
     Remote(GatewayClient),
     Offline,
 }
 
 impl GatewayLink {
-    fn client(&self) -> Option<&GatewayClient> {
+    pub(crate) fn client(&self) -> Option<&GatewayClient> {
         match self {
             Self::Local(c) | Self::Remote(c) => Some(c),
             Self::Offline => None,
         }
     }
 
-    const fn source(&self) -> RegistrySource {
+    pub(crate) const fn source(&self) -> RegistrySource {
         match self {
             Self::Local(_) => RegistrySource::Gateway,
             Self::Remote(_) => RegistrySource::RemoteGateway,
@@ -198,7 +198,7 @@ impl GatewayLink {
         }
     }
 
-    fn base_url(&self) -> String {
+    pub(crate) fn base_url(&self) -> String {
         self.client().map_or_else(
             || DEFAULT_GATEWAY_BASE_URL.to_owned(),
             |c| c.base_url().to_owned(),
@@ -206,7 +206,7 @@ impl GatewayLink {
     }
 
     /// Refuses local-file mutations while a remote gateway is selected.
-    fn require_local(&self) -> Result<(), CliError> {
+    pub(crate) fn require_local(&self) -> Result<(), CliError> {
         match self {
             Self::Remote(c) => Err(CliError::RemoteProviderConfig {
                 url: c.base_url().to_owned(),
@@ -216,7 +216,7 @@ impl GatewayLink {
     }
 
     /// Hot-reloads `providers.json` / `credentials.json` into a running local gateway.
-    async fn sync_local_change(&self) -> GatewaySync {
+    pub(crate) async fn sync_local_change(&self) -> GatewaySync {
         match self {
             Self::Local(c) => {
                 if c.reload_providers().await.is_ok() {
@@ -277,7 +277,7 @@ pub async fn execute_provider_command(
     }
 }
 
-async fn gateway_link(state_paths: &StatePaths) -> Result<GatewayLink, CliError> {
+pub(crate) async fn gateway_link(state_paths: &StatePaths) -> Result<GatewayLink, CliError> {
     let settings = state_paths.read_settings()?;
     match resolve_effective_target_mode(None, None, None, &settings)? {
         EffectiveTargetMode::Remote { endpoint, api_key } => {
@@ -314,7 +314,9 @@ async fn gateway_link(state_paths: &StatePaths) -> Result<GatewayLink, CliError>
     }
 }
 
-fn load_local_registry(state_paths: &StatePaths) -> Result<ProviderRuntimeRegistry, CliError> {
+pub(crate) fn load_local_registry(
+    state_paths: &StatePaths,
+) -> Result<ProviderRuntimeRegistry, CliError> {
     let settings = state_paths.read_settings()?;
     let default_proxy = resolve_effective_agy_proxy(None, &settings)?;
     ProviderRuntimeRegistry::load_from_dir(
@@ -325,11 +327,11 @@ fn load_local_registry(state_paths: &StatePaths) -> Result<ProviderRuntimeRegist
     .map_err(registry_error)
 }
 
-const fn registry_error(source: ProviderRegistryError) -> CliError {
+pub(crate) const fn registry_error(source: ProviderRegistryError) -> CliError {
     CliError::ProviderRegistry { source }
 }
 
-fn parse_provider_id(raw: &str) -> Result<ProviderId, CliError> {
+pub(crate) fn parse_provider_id(raw: &str) -> Result<ProviderId, CliError> {
     ProviderId::try_new(raw).map_err(|source| CliError::InvalidProviderId {
         raw: raw.to_owned(),
         source,

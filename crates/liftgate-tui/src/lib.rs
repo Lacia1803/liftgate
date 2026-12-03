@@ -193,6 +193,10 @@ async fn dispatch(
             render::run_provider(&state_paths, args).await?;
             Ok(0)
         }
+        Some(Commands::Route(args)) => {
+            render::run_route(&state_paths, args).await?;
+            Ok(0)
+        }
         Some(Commands::Agy(args)) => render::run_agy(&state_paths, args).await,
         Some(Commands::Proxy(args)) => {
             render::run_proxy(&state_paths, args).await?;

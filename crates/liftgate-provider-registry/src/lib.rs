@@ -28,6 +28,9 @@ pub use continuation::{
 };
 pub use conversation::ConversationTurn;
 pub use error::ProviderRegistryError;
+pub use liftgate_route_orchestrator::{
+    RouteOrchestrator, RouteOrchestratorError, SelectedRouteMember,
+};
 pub use persist::PersistError;
 pub use registry::{
     ProviderRegistry, ProviderSnapshot, ResolvedProvider, RouteHints, launch_revision,
@@ -44,4 +47,6 @@ pub mod files {
     pub const CONTINUATIONS: &str = "continuations.json";
     /// Caller session → provider pins.
     pub const SESSION_AFFINITY: &str = "session-affinity.json";
+    /// Model orchestration routes (`route:<id>`).
+    pub const ROUTES: &str = "routes.json";
 }

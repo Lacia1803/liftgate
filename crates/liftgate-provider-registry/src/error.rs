@@ -14,9 +14,27 @@ pub enum ProviderRegistryError {
     UnknownProvider { provider_id: String },
 
     #[error(
-        "invalid provider route `{spec}`; expected `<provider>`, `<provider>@<mode>` or `@<mode>`"
+        "invalid provider route `{spec}`; expected `<provider>`, `route:<id>`, `<provider>@<mode>`, `route:<id>@<mode>`, or `@<mode>`"
     )]
     InvalidRouteSpec { spec: String },
+
+    #[error("unknown route `{route_id}`")]
+    UnknownRoute { route_id: String },
+
+    #[error("route `{route_id}` is disabled")]
+    RouteDisabled { route_id: String },
+
+    #[error("no eligible member available in route `{route_id}`")]
+    NoEligibleRouteMember { route_id: String },
+
+    #[error("route `{route_id}` does not allow fallback on {reason}")]
+    FallbackNotAllowed {
+        route_id: String,
+        reason: liftgate_types::route::FallbackCondition,
+    },
+
+    #[error("invalid route configuration: {detail}")]
+    InvalidRouteConfig { detail: String },
 
     #[error("provider `{provider_id}` is disabled")]
     ProviderDisabled { provider_id: String },

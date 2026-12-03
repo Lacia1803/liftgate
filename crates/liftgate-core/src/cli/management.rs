@@ -594,3 +594,95 @@ pub struct CompletionsArgs {
     #[arg(long)]
     pub bin: Option<String>,
 }
+
+#[derive(Clone, Debug, Default, Args)]
+#[command(
+    after_help = "Examples:\n  lg route\n  lg route add coding --strategy weighted --member agy=70 --member openai:gpt-5.4=30 --fallback anthropic\n  lg route show coding\n  lg cx -P route:coding"
+)]
+pub struct RouteArgs {
+    #[command(subcommand)]
+    pub action: Option<RouteCommand>,
+
+    /// Emit structured JSON output.
+    #[arg(long, global = true)]
+    pub json: bool,
+}
+
+#[derive(Clone, Debug, Subcommand)]
+pub enum RouteCommand {
+    /// List configured orchestration routes, members, and active cooldowns.
+    #[command(visible_alias = "ls")]
+    List,
+
+    /// Show full configuration, member health, cooldowns, and recent fallbacks for one route.
+    #[command(visible_alias = "info")]
+    Show(RouteIdArg),
+
+    /// Create or update an orchestration route (`route:<id>`).
+    #[command(visible_alias = "set")]
+    Add(Box<RouteAddArgs>),
+
+    /// Enable a disabled route.
+    Enable(RouteIdArg),
+
+    /// Disable a route without deleting it.
+    Disable(RouteIdArg),
+
+    /// Delete a route from `routes.json`.
+    #[command(visible_aliases = ["rm", "delete"])]
+    Remove(RouteIdArg),
+
+    /// Clear an active in-memory member cooldown on the running gateway.
+    #[command(name = "clear-cooldown", visible_aliases = ["unblock", "reset-cooldown"])]
+    ClearCooldown(RouteClearCooldownArgs),
+}
+
+#[derive(Clone, Debug, Args)]
+pub struct RouteIdArg {
+    /// Route id (e.g. `coding` or `route:coding`).
+    pub id: String,
+}
+
+#[derive(Clone, Debug, Args)]
+pub struct RouteAddArgs {
+    /// Route id (e.g. `coding` or `route:coding`).
+    pub id: String,
+
+    /// Selection strategy across primary members (`weighted` or `priority`).
+    #[arg(long, default_value = "weighted")]
+    pub strategy: String,
+
+    /// Primary member spec: `<provider>[:<model>][=<weight>]` (repeatable, default weight 1).
+    #[arg(short = 'm', long = "member")]
+    pub members: Vec<String>,
+
+    /// Fallback member spec: `<provider>[:<model>]` (repeatable).
+    #[arg(short = 'f', long = "fallback")]
+    pub fallbacks: Vec<String>,
+
+    /// Conditions that trigger fallback (`quota_exhausted`, `budget_exceeded`, `rate_limited`).
+    #[arg(long = "fallback-on", value_delimiter = ',')]
+    pub fallback_on: Vec<String>,
+
+    /// Passive cooldown duration in seconds after a fallback trigger.
+    #[arg(long, default_value_t = liftgate_types::route::DEFAULT_ROUTE_COOLDOWN_SECS)]
+    pub cooldown: u64,
+
+    /// Optional optimization preset override for this route (`optimized` or `passthrough`).
+    #[arg(long)]
+    pub opt: Option<String>,
+
+    /// Create the route in a disabled state.
+    #[arg(long)]
+    pub disabled: bool,
+}
+
+#[derive(Clone, Debug, Args)]
+pub struct RouteClearCooldownArgs {
+    /// Provider id whose cooldown should be cleared.
+    pub provider_id: String,
+
+    /// Optional model id to narrow cooldown clearing to a single provider:model member.
+    #[arg(long)]
+    pub model: Option<String>,
+}

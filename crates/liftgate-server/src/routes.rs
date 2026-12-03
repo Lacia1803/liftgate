@@ -354,6 +354,27 @@ pub fn build_router<B: AcpBackend>(state: AppState<B>) -> Router {
             "/api/telemetry/providers/{provider_id}",
             get(handle_get_provider_detail::<B>),
         )
+        .route("/api/telemetry/routes", get(handle_get_routes::<B>))
+        .route(
+            "/api/telemetry/routes/upsert",
+            post(handle_upsert_route::<B>),
+        )
+        .route(
+            "/api/telemetry/routes/remove",
+            post(handle_remove_route::<B>),
+        )
+        .route(
+            "/api/telemetry/routes/enabled",
+            post(handle_set_route_enabled::<B>),
+        )
+        .route(
+            "/api/telemetry/routes/cooldown/clear",
+            post(handle_clear_route_cooldown::<B>),
+        )
+        .route(
+            "/api/telemetry/routes/{route_id}",
+            get(handle_get_route_detail::<B>),
+        )
         .route(
             "/api/admin/providers/reload",
             post(handle_reload_providers::<B>),
@@ -471,3 +492,6 @@ use dashboard::*;
 
 mod providers;
 use providers::*;
+
+mod orchestration;
+use orchestration::*;

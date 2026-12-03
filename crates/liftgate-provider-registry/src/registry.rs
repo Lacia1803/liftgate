@@ -5,6 +5,7 @@ use std::hash::{BuildHasher, RandomState};
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
+use liftgate_route_orchestrator::{RouteOrchestrator, RouteOrchestratorError};
 use liftgate_types::acp::AvailableModel;
 use liftgate_types::canonical::{
     CanonicalMessage, CanonicalPart, CanonicalRole, NormalizedTurnRequest,
@@ -15,10 +16,14 @@ use liftgate_types::provider::{
     ProviderId, ProviderModelEntry, ProviderProfileConfig, ProviderRegistryConfig,
     ProviderRouteSpec,
 };
+use liftgate_types::route::{
+    FallbackCondition, RouteConfig, RouteCooldownSnapshot, RouteFallbackEvent, RouteId,
+    RouteRegistryConfig,
+};
 use liftgate_types::telemetry::{ProviderReadiness, ProviderTelemetrySummary};
 use serde::{Deserialize, Serialize};
 
-use crate::affinity::SessionAffinityStore;
+use crate::affinity::{SessionAffinityStore, unix_now_secs};
 use crate::continuation::{
     AnthropicThinkingCache, ResponseContinuationStore, StoredResponseContinuation,
     ThoughtSignatureCache, collect_signatures_for, is_self_contained_continuation,
@@ -41,8 +46,10 @@ struct StoredCredentialsFile {
 struct RegistryInner {
     config: ProviderRegistryConfig,
     credentials: StoredCredentialsFile,
+    routes: RouteRegistryConfig,
     providers_path: Option<PathBuf>,
     credentials_path: Option<PathBuf>,
+    routes_path: Option<PathBuf>,
     default_proxy: Option<ProxyUrl>,
 }
 
@@ -78,6 +85,12 @@ impl RegistryInner {
         self.credentials_path
             .clone()
             .map(|path| (path, self.credentials.clone()))
+    }
+
+    fn routes_write(&self) -> Option<(PathBuf, RouteRegistryConfig)> {
+        self.routes_path
+            .clone()
+            .map(|path| (path, self.routes.clone()))
     }
 
     fn state_root(&self) -> Option<PathBuf> {
@@ -121,6 +134,8 @@ pub struct ResolvedProvider {
     pub optimization: OptimizationPolicy,
     pub api_key: Option<String>,
     pub effective_proxy: Option<ProxyUrl>,
+    pub route_id: Option<RouteId>,
+    pub pinned_model: Option<ModelId>,
 }
 
 /// Process-local cache scope for signed history from one provider account and model.
@@ -172,6 +187,7 @@ pub struct ProviderRegistry {
     conversations: Mutex<ConversationTracker>,
     thought_signatures: Mutex<ThoughtSignatureCache>,
     anthropic_thinking: Mutex<AnthropicThinkingCache>,
+    orchestrator: RouteOrchestrator,
 }
 
 impl std::fmt::Debug for ProviderRegistry {
@@ -198,8 +214,10 @@ impl ProviderRegistry {
             inner: RwLock::new(RegistryInner {
                 config: config.normalized(),
                 credentials: StoredCredentialsFile::default(),
+                routes: RouteRegistryConfig::default(),
                 providers_path: None,
                 credentials_path: None,
+                routes_path: None,
                 default_proxy,
             }),
             discovered: RwLock::new(HashMap::new()),
@@ -208,11 +226,12 @@ impl ProviderRegistry {
             conversations: Mutex::new(ConversationTracker::default()),
             thought_signatures: Mutex::new(ThoughtSignatureCache::default()),
             anthropic_thinking: Mutex::new(AnthropicThinkingCache::default()),
+            orchestrator: RouteOrchestrator::new(),
         }
     }
 
-    /// Loads `providers.json` and `credentials.json` from `state_dir` (built-in defaults when
-    /// absent). A present but unparsable file is an error, never silently replaced.
+    /// Loads `providers.json`, `credentials.json`, and `routes.json` from `state_dir` (built-in
+    /// defaults when absent). A present but unparsable file is an error, never silently replaced.
     pub fn load_from_dir(
         state_dir: &Path,
         fallback_agy_model: &ModelId,
@@ -228,6 +247,7 @@ impl ProviderRegistry {
         let state_dir = state_dir_buf.as_path();
         let providers_path = state_dir.join(files::PROVIDERS);
         let credentials_path = state_dir.join(files::CREDENTIALS);
+        let routes_path = state_dir.join(files::ROUTES);
         let config = match read_json_strict::<ProviderRegistryConfig>(&providers_path)? {
             Some(cfg) => cfg.normalized(),
             None => {
@@ -240,12 +260,17 @@ impl ProviderRegistry {
         };
         let credentials =
             read_json_strict::<StoredCredentialsFile>(&credentials_path)?.unwrap_or_default();
+        let routes = read_json_strict::<RouteRegistryConfig>(&routes_path)?
+            .unwrap_or_default()
+            .normalized();
         Ok(Self {
             inner: RwLock::new(RegistryInner {
                 config,
                 credentials,
+                routes,
                 providers_path: Some(providers_path),
                 credentials_path: Some(credentials_path),
+                routes_path: Some(routes_path),
                 default_proxy,
             }),
             discovered: RwLock::new(HashMap::new()),
@@ -258,6 +283,7 @@ impl ProviderRegistry {
             conversations: Mutex::new(ConversationTracker::default()),
             thought_signatures: Mutex::new(ThoughtSignatureCache::default()),
             anthropic_thinking: Mutex::new(AnthropicThinkingCache::default()),
+            orchestrator: RouteOrchestrator::new(),
         })
     }
 
@@ -273,19 +299,28 @@ impl ProviderRegistry {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Re-reads `providers.json` / `credentials.json` after an out-of-process edit (`lg provider`).
-    /// Returns `Ok(false)` for in-memory registries; on a corrupt file the current state is kept.
+    /// Re-reads `providers.json` / `credentials.json` / `routes.json` after an out-of-process edit
+    /// (`lg provider`). Returns `Ok(false)` for in-memory registries; on a corrupt file the current
+    /// state is kept.
     pub fn reload_from_disk(&self) -> Result<bool, ProviderRegistryError> {
-        let (prov_path, cred_path) = {
+        let (prov_path, cred_path, routes_path) = {
             let guard = self.read_guard();
             let Some(prov_path) = guard.providers_path.clone() else {
                 return Ok(false);
             };
-            (prov_path, guard.credentials_path.clone())
+            (
+                prov_path,
+                guard.credentials_path.clone(),
+                guard.routes_path.clone(),
+            )
         };
         let config = read_json_strict::<ProviderRegistryConfig>(&prov_path)?;
         let credentials = match cred_path {
             Some(ref path) => read_json_strict::<StoredCredentialsFile>(path)?,
+            None => None,
+        };
+        let routes = match routes_path {
+            Some(ref path) => read_json_strict::<RouteRegistryConfig>(path)?,
             None => None,
         };
         let mut guard = self.write_guard();
@@ -293,6 +328,11 @@ impl ProviderRegistry {
             guard.config = cfg.normalized();
         }
         guard.credentials = credentials.unwrap_or_default();
+        if let Some(routes_cfg) = routes {
+            guard.routes = routes_cfg.normalized();
+        } else if guard.routes_path.is_some() {
+            guard.routes = RouteRegistryConfig::default();
+        }
         Ok(true)
     }
 
@@ -460,14 +500,100 @@ impl ProviderRegistry {
         Ok(true)
     }
 
+    /// Returns all configured model routes in persisted order.
+    #[must_use]
+    pub fn routes(&self) -> Vec<RouteConfig> {
+        self.read_guard().routes.routes.clone()
+    }
+
+    /// Returns a configured route by identifier.
+    #[must_use]
+    pub fn route(&self, id: &RouteId) -> Option<RouteConfig> {
+        self.read_guard().routes.get(id).cloned()
+    }
+
+    /// Inserts or replaces a model route after validating that it has at least one member and
+    /// every referenced provider exists.
+    pub fn upsert_route(&self, route: RouteConfig) -> Result<(), ProviderRegistryError> {
+        if route.members.is_empty() {
+            return Err(ProviderRegistryError::InvalidRouteConfig {
+                detail: format!("route `{}` must define at least one member", route.id),
+            });
+        }
+        let to_write = {
+            let mut guard = self.write_guard();
+            for member in &route.members {
+                if guard.config.get(&member.provider).is_none() {
+                    return Err(unknown_provider(&member.provider));
+                }
+            }
+            guard.routes.upsert(route);
+            guard.routes = std::mem::take(&mut guard.routes).normalized();
+            guard.routes_write()
+        };
+        persist(to_write)
+    }
+
+    /// Removes a configured route by identifier. Returns `false` if no such route existed.
+    pub fn remove_route(&self, id: &RouteId) -> Result<bool, ProviderRegistryError> {
+        let to_write = {
+            let mut guard = self.write_guard();
+            if !guard.routes.remove(id) {
+                return Ok(false);
+            }
+            guard.routes_write()
+        };
+        persist(to_write)?;
+        Ok(true)
+    }
+
+    /// Enables or disables a configured route.
+    pub fn set_route_enabled(
+        &self,
+        id: &RouteId,
+        enabled: bool,
+    ) -> Result<(), ProviderRegistryError> {
+        let to_write = {
+            let mut guard = self.write_guard();
+            let route = guard.routes.get_mut(id).ok_or_else(|| unknown_route(id))?;
+            route.enabled = enabled;
+            guard.routes_write()
+        };
+        persist(to_write)
+    }
+
+    /// Returns a reference to the in-memory route orchestrator.
+    #[must_use]
+    pub fn orchestrator(&self) -> &RouteOrchestrator {
+        &self.orchestrator
+    }
+
+    /// Returns currently active route member cooldowns sorted by soonest expiry first.
+    #[must_use]
+    pub fn active_route_cooldowns(&self) -> Vec<RouteCooldownSnapshot> {
+        self.orchestrator.active_cooldowns(unix_now_secs())
+    }
+
+    /// Returns recent route fallback events ordered newest first.
+    #[must_use]
+    pub fn recent_route_fallbacks(&self) -> Vec<RouteFallbackEvent> {
+        self.orchestrator.recent_fallback_events()
+    }
+
+    /// Clears any passive cooldown recorded for `(provider, model)`.
+    pub fn clear_route_cooldown(&self, provider: &ProviderId, model: Option<&ModelId>) {
+        self.orchestrator.clear_cooldown(provider, model);
+    }
+
     /// Resolves the provider for a request: an explicit `/p/<spec>` or `x-liftgate-provider`
-    /// override first, then the provider a caller session is pinned to, then the active provider.
-    /// The returned flag is `true` when the provider was chosen explicitly by the caller.
+    /// override first (direct provider or `route:<id>`), then the provider a caller session is
+    /// pinned to, then the active provider. The returned flag is `true` when the provider or route
+    /// was chosen explicitly by the caller.
     pub fn resolve(
         &self,
         hints: &RouteHints<'_>,
     ) -> Result<(ResolvedProvider, bool), ProviderRegistryError> {
-        let route = match hints.url_spec.map(str::trim).filter(|s| !s.is_empty()) {
+        let route_spec = match hints.url_spec.map(str::trim).filter(|s| !s.is_empty()) {
             Some(spec) => Some(ProviderRouteSpec::parse(spec).ok_or_else(|| {
                 ProviderRegistryError::InvalidRouteSpec {
                     spec: spec.to_owned(),
@@ -475,43 +601,115 @@ impl ProviderRegistry {
             })?),
             None => None,
         };
-        let header_provider = match hints
+        let (header_provider, header_route) = match hints
             .provider_header
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            Some(raw) => Some(ProviderId::try_new(raw).map_err(|_| {
-                ProviderRegistryError::InvalidRouteSpec {
-                    spec: raw.to_owned(),
+            Some(raw) => {
+                if let Some(route_id) = RouteId::parse_prefixed(raw) {
+                    (None, Some(route_id))
+                } else {
+                    let provider_id = ProviderId::try_new(raw).map_err(|_| {
+                        ProviderRegistryError::InvalidRouteSpec {
+                            spec: raw.to_owned(),
+                        }
+                    })?;
+                    (Some(provider_id), None)
                 }
-            })?),
-            None => None,
+            }
+            None => (None, None),
         };
         let header_opt = hints
             .optimization_header
             .and_then(OptimizationPolicy::from_slug);
-        let route_opt = route.as_ref().and_then(|r| r.optimization.clone());
-        let explicit_provider = route.and_then(|r| r.provider).or(header_provider);
+        let route_opt = route_spec.as_ref().and_then(|r| r.optimization.clone());
+        let url_provider = route_spec.as_ref().and_then(|r| r.provider.clone());
+        let url_route = route_spec.and_then(|r| r.route);
+        let explicit_provider = url_provider.or(header_provider);
+        let explicit_route = url_route.or(header_route);
 
         let guard = self.read_guard();
-        let (target_id, pinned_opt, explicit) = match explicit_provider {
-            Some(id) => (id, None, true),
-            None => {
+        let (target_id, pinned_opt, resolved_route_id, pinned_model, explicit) =
+            if let Some(id) = explicit_provider {
+                (id, None, None, None, true)
+            } else if let Some(route_id) = explicit_route {
+                let route_cfg = guard
+                    .routes
+                    .get(&route_id)
+                    .ok_or_else(|| unknown_route(&route_id))?;
+                if !route_cfg.enabled {
+                    return Err(ProviderRegistryError::RouteDisabled {
+                        route_id: route_id.as_str().to_owned(),
+                    });
+                }
+                let pinned = if hints.session_keys.is_empty() {
+                    None
+                } else {
+                    lock(&self.session_affinity).lookup(hints.session_keys)
+                };
+                if let Some(binding) = pinned
+                    && binding.route_id.as_ref() == Some(&route_id)
+                    && guard
+                        .config
+                        .get(&binding.provider_id)
+                        .is_some_and(|p| p.enabled)
+                {
+                    (
+                        binding.provider_id,
+                        Some(binding.optimization),
+                        Some(route_id),
+                        binding.model,
+                        true,
+                    )
+                } else {
+                    let selected = self
+                        .orchestrator
+                        .select_initial(route_cfg, unix_now_secs(), |pid| {
+                            guard
+                                .config
+                                .get(pid)
+                                .is_some_and(|p| guard.readiness(p).is_ready())
+                        })
+                        .map_err(map_orchestrator_error)?;
+                    (
+                        selected.provider,
+                        selected.optimization,
+                        Some(route_cfg.id.clone()),
+                        selected.model,
+                        true,
+                    )
+                }
+            } else {
                 let pinned = if hints.session_keys.is_empty() {
                     None
                 } else {
                     lock(&self.session_affinity).lookup(hints.session_keys)
                 };
                 match pinned {
-                    Some((pinned_id, opt))
-                        if guard.config.get(&pinned_id).is_some_and(|p| p.enabled) =>
+                    Some(binding)
+                        if guard
+                            .config
+                            .get(&binding.provider_id)
+                            .is_some_and(|p| p.enabled) =>
                     {
-                        (pinned_id, Some(opt), false)
+                        (
+                            binding.provider_id,
+                            Some(binding.optimization),
+                            binding.route_id,
+                            binding.model,
+                            false,
+                        )
                     }
-                    _ => (guard.config.active_provider.clone(), None, false),
+                    _ => (
+                        guard.config.active_provider.clone(),
+                        None,
+                        None,
+                        None,
+                        false,
+                    ),
                 }
-            }
-        };
+            };
 
         let profile = guard
             .config
@@ -538,9 +736,79 @@ impl ProviderRegistry {
                 optimization,
                 api_key,
                 effective_proxy,
+                route_id: resolved_route_id,
+                pinned_model,
             },
             explicit,
         ))
+    }
+
+    /// Resolves a fallback member within `route_id` after `failed_provider` fails with `reason`.
+    /// Records a passive cooldown on `(failed_provider, failed_model)` and returns the selected
+    /// replacement provider.
+    pub fn resolve_route_fallback(
+        &self,
+        route_id: &RouteId,
+        failed_provider: &ProviderId,
+        failed_model: Option<&ModelId>,
+        reason: FallbackCondition,
+        excluded_providers: &[ProviderId],
+        override_optimization: Option<&OptimizationPolicy>,
+    ) -> Result<ResolvedProvider, ProviderRegistryError> {
+        let guard = self.read_guard();
+        let route_cfg = guard
+            .routes
+            .get(route_id)
+            .ok_or_else(|| unknown_route(route_id))?;
+        let selected = self
+            .orchestrator
+            .select_fallback(
+                route_cfg,
+                failed_provider,
+                failed_model,
+                reason,
+                excluded_providers,
+                unix_now_secs(),
+                |pid| {
+                    guard
+                        .config
+                        .get(pid)
+                        .is_some_and(|p| guard.readiness(p).is_ready())
+                },
+            )
+            .map_err(map_orchestrator_error)?;
+        let profile = guard
+            .config
+            .get(&selected.provider)
+            .cloned()
+            .ok_or_else(|| unknown_provider(&selected.provider))?;
+        if !profile.enabled {
+            return Err(ProviderRegistryError::ProviderDisabled {
+                provider_id: profile.id.as_str().to_owned(),
+            });
+        }
+        let optimization = override_optimization
+            .cloned()
+            .or(selected.optimization)
+            .or_else(|| profile.optimization.clone())
+            .unwrap_or_else(|| guard.config.optimization.clone());
+        let capabilities = profile.capabilities();
+        let api_key = resolve_api_key(&profile.id, &profile.auth, &guard.credentials.keys);
+        let effective_proxy = guard.effective_proxy(&profile);
+        Ok(ResolvedProvider {
+            profile,
+            capabilities,
+            optimization,
+            api_key,
+            effective_proxy,
+            route_id: Some(route_id.clone()),
+            pinned_model: selected.model,
+        })
+    }
+
+    /// Records a route fallback telemetry event in the orchestrator's bounded history ring.
+    pub fn record_route_fallback_event(&self, event: RouteFallbackEvent) {
+        self.orchestrator.record_fallback_event(event);
     }
 
     /// Pins caller session `keys` to `resolved` so later turns of the same session keep using it
@@ -558,6 +826,8 @@ impl ProviderRegistry {
             keys,
             &resolved.profile.id,
             &resolved.optimization,
+            resolved.route_id.as_ref(),
+            resolved.pinned_model.as_ref(),
             overwrite,
         );
         if let Some((path, snapshot)) = to_write {
@@ -846,6 +1116,33 @@ impl ProviderRegistry {
 fn unknown_provider(id: &ProviderId) -> ProviderRegistryError {
     ProviderRegistryError::UnknownProvider {
         provider_id: id.as_str().to_owned(),
+    }
+}
+
+fn unknown_route(id: &RouteId) -> ProviderRegistryError {
+    ProviderRegistryError::UnknownRoute {
+        route_id: id.as_str().to_owned(),
+    }
+}
+
+fn map_orchestrator_error(err: RouteOrchestratorError) -> ProviderRegistryError {
+    match err {
+        RouteOrchestratorError::NoEligibleMember { route_id } => {
+            ProviderRegistryError::NoEligibleRouteMember {
+                route_id: route_id.as_str().to_owned(),
+            }
+        }
+        RouteOrchestratorError::RouteDisabled { route_id } => {
+            ProviderRegistryError::RouteDisabled {
+                route_id: route_id.as_str().to_owned(),
+            }
+        }
+        RouteOrchestratorError::FallbackNotAllowed { route_id, reason } => {
+            ProviderRegistryError::FallbackNotAllowed {
+                route_id: route_id.as_str().to_owned(),
+                reason,
+            }
+        }
     }
 }
 
@@ -1294,5 +1591,349 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn make_ready_provider(reg: &ProviderRegistry, id: &ProviderId) {
+        let mut profile = reg.profile(id).expect("provider must exist");
+        profile.auth = ApiKeySource::Stored;
+        profile.enabled = true;
+        reg.upsert_provider(profile, Some("sk-test-key".to_owned()))
+            .unwrap();
+    }
+
+    fn route_member(
+        provider: ProviderId,
+        model: Option<ModelId>,
+        weight: u32,
+        role: liftgate_types::route::RouteMemberRole,
+    ) -> liftgate_types::route::RouteMemberConfig {
+        liftgate_types::route::RouteMemberConfig {
+            provider,
+            model,
+            weight,
+            role,
+            budget: None,
+        }
+    }
+
+    fn sample_route(
+        id: &str,
+        strategy: liftgate_types::route::RouteStrategy,
+        members: Vec<liftgate_types::route::RouteMemberConfig>,
+        fallback_on: Vec<FallbackCondition>,
+    ) -> RouteConfig {
+        RouteConfig {
+            id: RouteId::try_new(id).unwrap(),
+            strategy,
+            members,
+            fallback_on,
+            optimization: None,
+            cooldown_secs: liftgate_types::route::DEFAULT_ROUTE_COOLDOWN_SECS,
+            enabled: true,
+        }
+    }
+
+    #[test]
+    fn routes_json_round_trip_and_corrupt_file_detection() {
+        let dir = std::env::temp_dir().join(format!("lg-routes-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let routes_path = dir.join(files::ROUTES);
+
+        // Corrupt routes.json returns CorruptStateFile and is not overwritten.
+        std::fs::write(&routes_path, b"{ \"routes\": [").unwrap();
+        let err = ProviderRegistry::load_from_dir(&dir, &ModelId::fallback_primary(), None)
+            .expect_err("corrupt routes.json must fail to load");
+        assert!(matches!(
+            err,
+            ProviderRegistryError::CorruptStateFile { .. }
+        ));
+        assert_eq!(std::fs::read(&routes_path).unwrap(), b"{ \"routes\": [");
+
+        std::fs::remove_file(&routes_path).unwrap();
+        let reg =
+            ProviderRegistry::load_from_dir(&dir, &ModelId::fallback_primary(), None).unwrap();
+        assert!(reg.routes().is_empty());
+
+        let coding_id = RouteId::try_new("coding").unwrap();
+        let gpt = ModelId::try_new("gpt-5.4").unwrap();
+        let route = sample_route(
+            "coding",
+            liftgate_types::route::RouteStrategy::Priority,
+            vec![
+                route_member(
+                    ProviderId::openai(),
+                    Some(gpt.clone()),
+                    1,
+                    liftgate_types::route::RouteMemberRole::Primary,
+                ),
+                route_member(
+                    ProviderId::anthropic(),
+                    None,
+                    1,
+                    liftgate_types::route::RouteMemberRole::Fallback,
+                ),
+            ],
+            vec![FallbackCondition::QuotaExhausted],
+        );
+        reg.upsert_route(route).unwrap();
+        assert_eq!(reg.routes().len(), 1);
+
+        let reloaded =
+            ProviderRegistry::load_from_dir(&dir, &ModelId::fallback_primary(), None).unwrap();
+        let loaded_route = reloaded
+            .route(&coding_id)
+            .expect("route should persist across reload");
+        assert_eq!(loaded_route.members.len(), 2);
+        assert_eq!(loaded_route.members[0].model, Some(gpt));
+
+        reloaded.set_route_enabled(&coding_id, false).unwrap();
+        assert!(!reloaded.route(&coding_id).unwrap().enabled);
+        assert!(reloaded.remove_route(&coding_id).unwrap());
+        assert!(!reloaded.remove_route(&coding_id).unwrap());
+        assert!(reloaded.route(&coding_id).is_none());
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn upsert_route_rejects_empty_members_and_unknown_providers() {
+        let reg = registry_with("agy");
+        let empty = sample_route(
+            "empty",
+            liftgate_types::route::RouteStrategy::Priority,
+            vec![],
+            vec![],
+        );
+        assert!(matches!(
+            reg.upsert_route(empty),
+            Err(ProviderRegistryError::InvalidRouteConfig { .. })
+        ));
+
+        let unknown_member = sample_route(
+            "bad-member",
+            liftgate_types::route::RouteStrategy::Priority,
+            vec![route_member(
+                ProviderId::try_new("nonexistent-provider").unwrap(),
+                None,
+                1,
+                liftgate_types::route::RouteMemberRole::Primary,
+            )],
+            vec![],
+        );
+        assert!(matches!(
+            reg.upsert_route(unknown_member),
+            Err(ProviderRegistryError::UnknownProvider { .. })
+        ));
+    }
+
+    #[test]
+    fn resolve_route_via_url_spec_and_provider_header_sets_route_and_model() {
+        let reg = registry_with("agy");
+        make_ready_provider(&reg, &ProviderId::openai());
+        make_ready_provider(&reg, &ProviderId::anthropic());
+
+        let gpt = ModelId::try_new("gpt-5.4").unwrap();
+        let route = sample_route(
+            "coding",
+            liftgate_types::route::RouteStrategy::Priority,
+            vec![
+                route_member(
+                    ProviderId::openai(),
+                    Some(gpt.clone()),
+                    1,
+                    liftgate_types::route::RouteMemberRole::Primary,
+                ),
+                route_member(
+                    ProviderId::anthropic(),
+                    None,
+                    1,
+                    liftgate_types::route::RouteMemberRole::Fallback,
+                ),
+            ],
+            vec![FallbackCondition::QuotaExhausted],
+        );
+        reg.upsert_route(route).unwrap();
+
+        let (via_url, explicit) = reg
+            .resolve(&RouteHints {
+                url_spec: Some("route:coding"),
+                ..RouteHints::default()
+            })
+            .unwrap();
+        assert!(explicit);
+        assert_eq!(via_url.profile.id, ProviderId::openai());
+        assert_eq!(
+            via_url.route_id.as_ref().map(RouteId::as_str),
+            Some("coding")
+        );
+        assert_eq!(via_url.pinned_model.as_ref(), Some(&gpt));
+
+        let (via_header, explicit) = reg
+            .resolve(&RouteHints {
+                provider_header: Some("route:coding"),
+                ..RouteHints::default()
+            })
+            .unwrap();
+        assert!(explicit);
+        assert_eq!(via_header.profile.id, ProviderId::openai());
+        assert_eq!(
+            via_header.route_id.as_ref().map(RouteId::as_str),
+            Some("coding")
+        );
+        assert_eq!(via_header.pinned_model.as_ref(), Some(&gpt));
+    }
+
+    #[test]
+    fn route_session_affinity_stays_sticky_and_direct_provider_overrides() {
+        let reg = registry_with("agy");
+        make_ready_provider(&reg, &ProviderId::openai());
+        make_ready_provider(&reg, &ProviderId::anthropic());
+
+        let route = sample_route(
+            "weighted",
+            liftgate_types::route::RouteStrategy::Weighted,
+            vec![
+                route_member(
+                    ProviderId::openai(),
+                    Some(ModelId::try_new("gpt-5.4").unwrap()),
+                    1,
+                    liftgate_types::route::RouteMemberRole::Primary,
+                ),
+                route_member(
+                    ProviderId::anthropic(),
+                    Some(ModelId::try_new("claude-sonnet-4-6").unwrap()),
+                    1,
+                    liftgate_types::route::RouteMemberRole::Primary,
+                ),
+            ],
+            vec![FallbackCondition::QuotaExhausted],
+        );
+        reg.upsert_route(route).unwrap();
+
+        let keys = vec!["sess:id:route-sticky-1".to_owned()];
+        let (first, explicit) = reg
+            .resolve(&RouteHints {
+                url_spec: Some("route:weighted"),
+                session_keys: &keys,
+                ..RouteHints::default()
+            })
+            .unwrap();
+        assert!(explicit);
+        assert_eq!(
+            first.route_id.as_ref().map(RouteId::as_str),
+            Some("weighted")
+        );
+        reg.record_session_affinity(&keys, &first, true);
+
+        // Subsequent turns on the same route stay pinned to the initial member.
+        for _ in 0..20 {
+            let (next, explicit) = reg
+                .resolve(&RouteHints {
+                    url_spec: Some("route:weighted"),
+                    session_keys: &keys,
+                    ..RouteHints::default()
+                })
+                .unwrap();
+            assert!(explicit);
+            assert_eq!(next.profile.id, first.profile.id);
+            assert_eq!(next.pinned_model, first.pinned_model);
+            assert_eq!(next.route_id, first.route_id);
+        }
+
+        // An unrouted turn with the same session key also preserves the route pin.
+        let (implicit, explicit) = reg
+            .resolve(&RouteHints {
+                session_keys: &keys,
+                ..RouteHints::default()
+            })
+            .unwrap();
+        assert!(!explicit);
+        assert_eq!(implicit.profile.id, first.profile.id);
+        assert_eq!(implicit.route_id, first.route_id);
+        assert_eq!(implicit.pinned_model, first.pinned_model);
+
+        // Explicit direct provider overrides the pinned route.
+        let (direct, explicit) = reg
+            .resolve(&RouteHints {
+                url_spec: Some("gemini"),
+                session_keys: &keys,
+                ..RouteHints::default()
+            })
+            .unwrap();
+        assert!(explicit);
+        assert_eq!(direct.profile.id, ProviderId::gemini());
+        assert_eq!(direct.route_id, None);
+        assert_eq!(direct.pinned_model, None);
+    }
+
+    #[test]
+    fn resolve_route_fallback_marks_cooldown_selects_fallback_and_respects_gating() {
+        let reg = registry_with("agy");
+        make_ready_provider(&reg, &ProviderId::openai());
+        make_ready_provider(&reg, &ProviderId::anthropic());
+
+        let coding_id = RouteId::try_new("coding").unwrap();
+        let gpt = ModelId::try_new("gpt-5.4").unwrap();
+        let sonnet = ModelId::try_new("claude-sonnet-4-6").unwrap();
+        let route = sample_route(
+            "coding",
+            liftgate_types::route::RouteStrategy::Priority,
+            vec![
+                route_member(
+                    ProviderId::openai(),
+                    Some(gpt.clone()),
+                    1,
+                    liftgate_types::route::RouteMemberRole::Primary,
+                ),
+                route_member(
+                    ProviderId::anthropic(),
+                    Some(sonnet.clone()),
+                    1,
+                    liftgate_types::route::RouteMemberRole::Fallback,
+                ),
+            ],
+            vec![FallbackCondition::QuotaExhausted],
+        );
+        reg.upsert_route(route).unwrap();
+
+        // Disallowed condition is rejected without marking a cooldown.
+        assert!(matches!(
+            reg.resolve_route_fallback(
+                &coding_id,
+                &ProviderId::openai(),
+                Some(&gpt),
+                FallbackCondition::RateLimited,
+                &[],
+                None,
+            ),
+            Err(ProviderRegistryError::FallbackNotAllowed {
+                reason: FallbackCondition::RateLimited,
+                ..
+            })
+        ));
+        assert!(reg.active_route_cooldowns().is_empty());
+
+        // Allowed condition marks cooldown and selects the fallback member.
+        let fallback = reg
+            .resolve_route_fallback(
+                &coding_id,
+                &ProviderId::openai(),
+                Some(&gpt),
+                FallbackCondition::QuotaExhausted,
+                &[],
+                None,
+            )
+            .unwrap();
+        assert_eq!(fallback.profile.id, ProviderId::anthropic());
+        assert_eq!(fallback.route_id.as_ref(), Some(&coding_id));
+        assert_eq!(fallback.pinned_model.as_ref(), Some(&sonnet));
+
+        let cooldowns = reg.active_route_cooldowns();
+        assert_eq!(cooldowns.len(), 1);
+        assert_eq!(cooldowns[0].provider, ProviderId::openai());
+        assert_eq!(cooldowns[0].model, Some(gpt.clone()));
+
+        reg.clear_route_cooldown(&ProviderId::openai(), Some(&gpt));
+        assert!(reg.active_route_cooldowns().is_empty());
     }
 }

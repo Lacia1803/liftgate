@@ -219,6 +219,9 @@ impl From<ProviderRegistryError> for GatewayError {
             ProviderRegistryError::UnknownProvider { provider_id } => Self::NotFound {
                 resource: format!("provider:{provider_id}"),
             },
+            ProviderRegistryError::UnknownRoute { route_id } => Self::NotFound {
+                resource: format!("route:{route_id}"),
+            },
             ProviderRegistryError::InvalidRouteSpec { spec } => Self::NotFound {
                 resource: format!("provider:{spec}"),
             },
@@ -226,6 +229,34 @@ impl From<ProviderRegistryError> for GatewayError {
             | ProviderRegistryError::ActiveProviderCannotBeDisabled { provider_id } => {
                 Self::ProviderDisabled { provider_id }
             }
+            ProviderRegistryError::RouteDisabled { route_id } => Self::ProviderDisabled {
+                provider_id: format!("route:{route_id}"),
+            },
+            ProviderRegistryError::NoEligibleRouteMember { route_id } => {
+                Self::UpstreamProviderHttp {
+                    status: StatusCode::SERVICE_UNAVAILABLE,
+                    openai_type: "api_error",
+                    openai_code: "no_eligible_route_member",
+                    anthropic_type: "api_error",
+                    message: format!("no eligible member available in route `{route_id}`"),
+                }
+            }
+            ProviderRegistryError::FallbackNotAllowed { route_id, reason } => {
+                Self::UpstreamProviderHttp {
+                    status: StatusCode::SERVICE_UNAVAILABLE,
+                    openai_type: "api_error",
+                    openai_code: "fallback_not_allowed",
+                    anthropic_type: "api_error",
+                    message: format!("route `{route_id}` does not allow fallback on {reason}"),
+                }
+            }
+            ProviderRegistryError::InvalidRouteConfig { detail } => Self::UpstreamProviderHttp {
+                status: StatusCode::BAD_REQUEST,
+                openai_type: "invalid_request_error",
+                openai_code: "invalid_route_config",
+                anthropic_type: "invalid_request_error",
+                message: format!("invalid route configuration: {detail}"),
+            },
             ProviderRegistryError::PreviousResponseNotFound { response_id } => {
                 Self::PreviousResponseNotFound { response_id }
             }

@@ -15,6 +15,7 @@ members = [
     "crates/liftgate-tool-virtualizer",
     "crates/liftgate-tool-failures",
     "crates/liftgate-media-retention",
+    "crates/liftgate-route-orchestrator",
     "crates/liftgate-usage-ledger",
     "crates/liftgate-context-capture",
     "crates/liftgate-provider-stateful",
@@ -54,6 +55,7 @@ liftgate-types = { path = "crates/liftgate-types", default-features = false }
 liftgate-tool-virtualizer = { path = "crates/liftgate-tool-virtualizer", default-features = false }
 liftgate-tool-failures = { path = "crates/liftgate-tool-failures", default-features = false }
 liftgate-media-retention = { path = "crates/liftgate-media-retention", default-features = false }
+liftgate-route-orchestrator = { path = "crates/liftgate-route-orchestrator", default-features = false }
 liftgate-usage-ledger = { path = "crates/liftgate-usage-ledger", default-features = false }
 liftgate-context-capture = { path = "crates/liftgate-context-capture", default-features = false }
 liftgate-provider-stateful = { path = "crates/liftgate-provider-stateful", default-features = false }

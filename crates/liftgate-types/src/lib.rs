@@ -12,6 +12,7 @@ pub mod parser;
 pub mod pricing;
 pub mod provider;
 pub mod quota;
+pub mod route;
 pub mod session_key;
 pub mod telemetry;
 

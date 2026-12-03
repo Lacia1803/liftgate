@@ -171,6 +171,10 @@ pub enum Commands {
     #[command(visible_aliases = ["pv", "providers"])]
     Provider(ProviderArgs),
 
+    /// Configure and inspect weighted/priority model orchestration routes (`route:<id>`).
+    #[command(visible_aliases = ["routes", "rt"])]
+    Route(RouteArgs),
+
     /// View, set (`lg proxy 7890`), or clear (`lg proxy off`) the outbound proxy forced into `agy` (default: none).
     #[command(visible_alias = "px")]
     Proxy(ProxyArgs),
