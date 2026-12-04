@@ -665,7 +665,7 @@ pub struct RouteAddArgs {
     pub fallback_on: Vec<String>,
 
     /// Passive cooldown duration in seconds after a fallback trigger.
-    #[arg(long, default_value_t = liftgate_types::route::DEFAULT_ROUTE_COOLDOWN_SECS)]
+    #[arg(long, default_value_t = liftgate_config_defaults::DEFAULT_ROUTE_COOLDOWN_SECS)]
     pub cooldown: u64,
 
     /// Optional optimization preset override for this route (`optimized` or `passthrough`).

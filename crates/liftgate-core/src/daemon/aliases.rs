@@ -91,13 +91,6 @@ pub fn execute_alias(args: &AliasArgs) -> Result<AliasOutcome, CliError> {
     install_or_remove_alias(&exe, &target_path, &stem, args.force, false)
 }
 
-pub fn render_completions(shell: clap_complete::Shell, bin_name: &str) -> String {
-    let mut cmd = Cli::command();
-    let mut buf = Vec::with_capacity(8192);
-    clap_complete::generate(shell, &mut cmd, bin_name, &mut buf);
-    String::from_utf8_lossy(&buf).into_owned()
-}
-
 pub(super) fn validate_alias_stem(raw: &str) -> Result<String, CliError> {
     let trimmed = raw.trim();
     let stripped = trimmed

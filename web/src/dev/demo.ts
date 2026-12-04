@@ -2441,6 +2441,18 @@ export function createDemoClient(): GatewayClient {
       return wait(usageReport(range));
     },
 
+    async launchers() {
+      return { command_prefix: "lg", more_profiles: false, directories: [
+        { launcher: "cxa", recent: [{ id: "50b7518c-8668-40e7-843b-7fd73737a101", thread_name: "Dashboard navigation" }], path: "~/.liftgate/desktop/sessions/codex-app-default/codex-home", present: true, profile_id: null },
+        { launcher: "cx", path: "~/.codex", present: true, profile_id: null },
+        { launcher: "cd", path: "~/Library/Application Support/Claude-3p", present: true, profile_id: null },
+        { launcher: "cc", path: "~/.claude", present: true, profile_id: null },
+        { launcher: "oc", path: "~/.local/share/opencode", present: false, profile_id: null },
+        { launcher: "omp", path: "~/.omp/agent", present: false, profile_id: null },
+        { launcher: "pi", path: "~/.pi/agent", present: false, profile_id: null },
+        { launcher: "dsh", path: "~/.dsh", present: false, profile_id: null },
+      ] };
+    },
     quota(options: { provider?: string; refresh?: boolean } = {}): Promise<QuotaReport> {
       const all = demoQuota(Date.now(), options.refresh ?? false).providers;
       const providers = options.provider ? all.filter((p) => p.provider_id === options.provider) : all;

@@ -21,7 +21,7 @@ pub const ROUTE_SPEC_PREFIX: &str = "route:";
 pub const MAX_ROUTE_ID_BYTES: usize = 64;
 
 /// Default passive cooldown duration (5 minutes) applied to a failed route member.
-pub const DEFAULT_ROUTE_COOLDOWN_SECS: u64 = 300;
+pub use liftgate_config_defaults::DEFAULT_ROUTE_COOLDOWN_SECS;
 
 /// Current schema version for [`RouteRegistryConfig`].
 pub const DEFAULT_ROUTE_REGISTRY_VERSION: u32 = 1;

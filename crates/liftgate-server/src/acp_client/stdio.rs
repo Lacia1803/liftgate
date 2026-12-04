@@ -256,9 +256,7 @@ pub(super) async fn run_abort_worker(
     }
 }
 
-pub(super) fn canonicalize_or_keep(path: &Path) -> PathBuf {
-    dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
-}
+pub(super) use liftgate_executable_path::canonicalize_clean as canonicalize_or_keep;
 
 fn truncate_snippet(input: &str, max_chars: usize) -> String {
     let Some((byte_idx, _)) = input.char_indices().nth(max_chars) else {

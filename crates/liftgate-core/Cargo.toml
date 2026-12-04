@@ -11,13 +11,17 @@ repository.workspace = true
 default = []
 
 [dependencies]
+liftgate-transfer-progress.workspace = true
+liftgate-proxy-env.workspace = true
+liftgate-display-format.workspace = true
+liftgate-executable-path.workspace = true
+liftgate-cli-args.workspace = true
+liftgate-launcher-history.workspace = true
 liftgate-desktop-catalog.workspace = true
 liftgate-auto-update = { workspace = true }
 liftgate-harness = { workspace = true }
 liftgate-server = { workspace = true }
 liftgate-types = { workspace = true }
-clap = { workspace = true }
-clap_complete = { workspace = true }
 dunce = { workspace = true }
 flate2 = { workspace = true }
 serde = { workspace = true }

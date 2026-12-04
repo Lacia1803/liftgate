@@ -1,4 +1,5 @@
 use super::*;
+use liftgate_display_format::format_elapsed_ms;
 
 pub(super) fn draw_auto_update_manager(frame: &mut Frame<'_>, app: &AutoUpdateManagerApp) {
     let root = centered_rect(108, 30, frame.area());
@@ -145,7 +146,7 @@ pub(super) fn draw_auto_update_manager(frame: &mut Frame<'_>, app: &AutoUpdateMa
 
                 let last_check = row
                     .last_check_unix_ms
-                    .map_or_else(|| "never".to_owned(), |ts| format_relative_ms(ts, now));
+                    .map_or_else(|| "never".to_owned(), |ts| format_elapsed_ms(ts, now));
 
                 let is_busy_target = app.running_target.is_some_and(|(t, _)| t == row.target)
                     || (app.running_batch && row.enabled);
@@ -240,10 +241,10 @@ pub(super) fn draw_auto_update_manager(frame: &mut Frame<'_>, app: &AutoUpdateMa
             sel.last_update_unix_ms,
         ) {
             (Some(from), Some(to), Some(ts)) => {
-                format!("v{from} -> v{to} ({})", format_relative_ms(ts, now))
+                format!("v{from} -> v{to} ({})", format_elapsed_ms(ts, now))
             }
             (_, Some(to), Some(ts)) => {
-                format!("-> v{to} ({})", format_relative_ms(ts, now))
+                format!("-> v{to} ({})", format_elapsed_ms(ts, now))
             }
             _ => "none recorded yet".to_owned(),
         };
@@ -500,21 +501,6 @@ fn format_interval_mins(mins: u64) -> String {
         format!("{}h", mins / 60)
     } else {
         format!("{mins}m")
-    }
-}
-
-fn format_relative_ms(ts_unix_ms: u64, now_ms: u64) -> String {
-    let elapsed_secs = now_ms.saturating_sub(ts_unix_ms) / 1_000;
-    if elapsed_secs < 5 {
-        "just now".to_owned()
-    } else if elapsed_secs < 60 {
-        format!("{elapsed_secs}s ago")
-    } else if elapsed_secs < 3_600 {
-        format!("{}m ago", elapsed_secs / 60)
-    } else if elapsed_secs < 86_400 {
-        format!("{}h ago", elapsed_secs / 3_600)
-    } else {
-        format!("{}d ago", elapsed_secs / 86_400)
     }
 }
 

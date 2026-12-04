@@ -1,20 +1,15 @@
 import * as React from "react";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { CircleAlert, CircleCheck, CopyPlus, ExternalLink, Pencil, Play, Plus, Star } from "lucide-react";
-import { CodeBlock } from "@/components/CodeBlock";
+import { CircleAlert, CircleCheck, CopyPlus, Pencil, Play, Plus, Star } from "lucide-react";
 import { CopyButton } from "@/components/CopyButton";
 import { type EditorTarget, ProviderEditor, type RemovalAction } from "@/components/ProviderEditor";
 import {
   Button,
   Card,
-  Disclosure,
   EmptyState,
   Note,
   Pill,
-  ProviderBadge,
-  Segmented,
   Switch,
-  SwitchRow,
   type Tone,
 } from "@/components/ui";
 import { useGateway } from "@/hooks/gateway";
@@ -23,8 +18,6 @@ import { formatNumber, formatUsd } from "@/lib/format";
 import { useI18n } from "@/lib/i18n";
 import { driverLabel, isStatefulProvider, providerMeta, providerReadiness, sortProviders } from "@/lib/provider";
 import type {
-  OptimizationMode,
-  OptimizationPolicy,
   ProviderProbeFailure,
   ProviderProbeReport,
   ProviderReadiness,
@@ -33,10 +26,8 @@ import type {
 } from "@/types/telemetry";
 
 const BUILTIN_IDS: ReadonlySet<string> = new Set(["agy", "openai", "anthropic", "gemini", "codex-app-server", "grok-acp"]);
-const ORCHESTRATION_ISSUE = "https://github.com/acking-you/liftgate/issues/38";
 
 type Flash = { tone: "ok" | "err"; text: string; undoTo?: string };
-type SpillChoice = "auto" | "on" | "off";
 
 const READINESS_TONE: Record<ProviderReadiness, Tone> = {
   ready: "ok",
@@ -44,23 +35,6 @@ const READINESS_TONE: Record<ProviderReadiness, Tone> = {
   disabled: "neutral",
   unknown: "neutral",
 };
-
-/** Boolean optimization switches that are on (spill has its own three-way control). */
-function enabledSwitches(policy: OptimizationPolicy): number {
-  return [
-    policy.prompt_distillation,
-    policy.tool_virtualization,
-    policy.code_mode_enhancements,
-    policy.strip_billing_noise,
-    policy.media_retention ?? false,
-  ].filter(Boolean).length;
-}
-
-function spillChoice(policy: OptimizationPolicy): SpillChoice {
-  if (policy.spill_truncation === true) return "on";
-  if (policy.spill_truncation === false) return "off";
-  return "auto";
-}
 
 function KindLine({ p }: { p: ProviderTelemetrySummary }): React.JSX.Element {
   const { m } = useI18n();
@@ -251,8 +225,6 @@ export function ProvidersView(): React.JSX.Element {
 
   const providers = useMemo(() => sortProviders(snapshot?.providers ?? []), [snapshot?.providers]);
   const active = providers.find((p) => p.active) ?? null;
-  const optMode: OptimizationMode = snapshot?.optimization_mode ?? "optimized";
-  const policy = snapshot?.optimization_policy;
   const origin = client.origin;
 
   useEffect(
@@ -279,25 +251,6 @@ export function ProvidersView(): React.JSX.Element {
       })
       .catch((err: unknown) => showFlash({ tone: "err", text: t.failed(errorMessage(err)) }))
       .finally(() => setBusy(false));
-  };
-
-  const applyOptimization = (update: Parameters<typeof client.setOptimizationPolicy>[0], label: string): void => {
-    if (busy) return;
-    setBusy(true);
-    client
-      .setOptimizationPolicy(update)
-      .then(() => {
-        refresh();
-        showFlash({ tone: "ok", text: t.optApplied(label) });
-      })
-      .catch((err: unknown) => showFlash({ tone: "err", text: t.failed(errorMessage(err)) }))
-      .finally(() => setBusy(false));
-  };
-
-  const togglePolicy = (patch: Partial<OptimizationPolicy>): void => {
-    if (!policy) return;
-    const next = { ...policy, ...patch };
-    applyOptimization({ policy: next }, t.optModes.custom);
   };
 
   const mutate = (action: () => Promise<unknown>, success: string): void => {
@@ -348,17 +301,6 @@ export function ProvidersView(): React.JSX.Element {
         }
       : null;
 
-  const sdkProvider = active?.id ?? "agy";
-  const sdkSnippet = `# OpenAI SDK / Codex-compatible clients
-export OPENAI_BASE_URL="${origin}/p/${sdkProvider}/v1"
-# Anthropic SDK / Claude-compatible clients
-export ANTHROPIC_BASE_URL="${origin}/p/${sdkProvider}"
-
-# Launchers: one session on a provider, nothing global changes
-lg cx -P openai
-lg cc -P anthropic@passthrough
-lg oc --provider gemini --opt passthrough`;
-
   return (
     <>
       {flash && (
@@ -389,137 +331,6 @@ lg oc --provider gemini --opt passthrough`;
         </Note>
       )}
 
-      <div className="grid grid-cols-1 gap-4 xl:grid-cols-[minmax(0,1fr)_minmax(0,1.25fr)]">
-        <Card className="min-w-0" title={t.routes.title} sub={t.routes.sub}>
-          <div className="flex flex-col gap-3">
-            {active && (
-              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-line bg-surface-2/40 px-3 py-2">
-                <span className="inline-flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
-                  <code className="lg-num text-[12.5px] font-semibold text-fg" title={t.routes.defaultRouteHint}>
-                    {t.routes.defaultRoute}
-                  </code>
-                  <span className="text-fg-4" aria-hidden="true">
-                    →
-                  </span>
-                  <ProviderBadge id={active.id} className="text-[13px] font-medium text-fg" />
-                  <span className="lg-num truncate text-[12px] text-fg-3">{active.default_model}</span>
-                </span>
-                <Pill tone={READINESS_TONE[providerReadiness(active)]}>{t.status[providerReadiness(active)]}</Pill>
-              </div>
-            )}
-            <Disclosure head={<span className="font-medium text-fg-2">{t.routes.order}</span>}>
-              <ol className="m-0 flex list-none flex-col gap-2 p-0 pt-1 text-[12.5px] text-fg-2 [overflow-wrap:anywhere]">
-                {t.routingSteps.map((step, idx) => (
-                  <li key={idx} className="flex gap-2.5">
-                    <span className="lg-num flex size-5 shrink-0 items-center justify-center rounded-full bg-surface-2 text-[11px] text-fg-3">
-                      {idx + 1}
-                    </span>
-                    <span className="min-w-0">{step(<code>-P &lt;id&gt;</code>)}</span>
-                  </li>
-                ))}
-              </ol>
-              <p className="lg-hint m-0 mt-2.5 [overflow-wrap:anywhere]">
-                {t.routes.planned(
-                  <a className="inline-flex items-center gap-1 text-accent-fg underline" href={ORCHESTRATION_ISSUE} target="_blank" rel="noreferrer">
-                    #38 <ExternalLink className="size-3" />
-                  </a>,
-                )}
-              </p>
-            </Disclosure>
-          </div>
-        </Card>
-
-        <Card
-          className="min-w-0"
-          title={t.optTitle}
-          sub={t.optSub}
-          actions={
-            <Segmented<OptimizationMode>
-              ariaLabel={t.optTitle}
-              value={optMode}
-              onChange={(mode) => {
-                if (mode === optMode || mode === "custom") return;
-                applyOptimization({ mode }, t.optModes[mode]);
-              }}
-              options={[
-                { value: "optimized", label: t.optModes.optimized },
-                { value: "passthrough", label: t.optModes.passthrough },
-                ...(optMode === "custom" ? [{ value: "custom" as const, label: t.optModes.custom }] : []),
-              ]}
-            />
-          }
-        >
-          <p className="lg-hint m-0 mb-3">{t.optModeHint[optMode]}</p>
-          {policy && (
-            <Disclosure
-              key={optMode === "custom" ? "custom" : "preset"}
-              defaultOpen={optMode === "custom"}
-              head={<span className="font-medium text-fg-2">{t.optDetails}</span>}
-              meta={t.optEnabledCount(enabledSwitches(policy), 5)}
-            >
-              <div className="grid grid-cols-1 gap-x-8 gap-y-3 pt-1 md:grid-cols-2">
-                <SwitchRow
-                  title={t.optSwitches.prompt}
-                  hint={t.optSwitches.promptHint}
-                  checked={policy.prompt_distillation}
-                  disabled={busy}
-                  onChange={(v) => togglePolicy({ prompt_distillation: v })}
-                />
-                <SwitchRow
-                  title={t.optSwitches.tools}
-                  hint={t.optSwitches.toolsHint}
-                  checked={policy.tool_virtualization}
-                  disabled={busy}
-                  onChange={(v) => togglePolicy({ tool_virtualization: v })}
-                />
-                <SwitchRow
-                  title={t.optSwitches.codeMode}
-                  hint={t.optSwitches.codeModeHint}
-                  checked={policy.code_mode_enhancements}
-                  disabled={busy}
-                  onChange={(v) => togglePolicy({ code_mode_enhancements: v })}
-                />
-                <SwitchRow
-                  title={t.optSwitches.billing}
-                  hint={t.optSwitches.billingHint}
-                  checked={policy.strip_billing_noise}
-                  disabled={busy}
-                  onChange={(v) => togglePolicy({ strip_billing_noise: v })}
-                />
-                <SwitchRow
-                  title={t.optSwitches.media}
-                  hint={t.optSwitches.mediaHint}
-                  checked={policy.media_retention ?? false}
-                  disabled={busy}
-                  onChange={(v) => togglePolicy({ media_retention: v })}
-                />
-                <div className="flex flex-wrap items-start justify-between gap-x-4 gap-y-2 md:col-span-2">
-                  <div className="min-w-0">
-                    <div className="text-[12.5px] font-medium text-fg">{t.optSwitches.spill}</div>
-                    <p className="lg-hint m-0 mt-0.5">{t.optSwitches.spillHint}</p>
-                  </div>
-                  <Segmented<SpillChoice>
-                    ariaLabel={t.optSwitches.spill}
-                    value={spillChoice(policy)}
-                    onChange={(choice) =>
-                      togglePolicy({ spill_truncation: choice === "auto" ? null : choice === "on" })
-                    }
-                    options={[
-                      { value: "auto", label: t.optSwitches.spillAuto },
-                      { value: "on", label: t.optSwitches.spillOn },
-                      { value: "off", label: t.optSwitches.spillOff },
-                    ]}
-                  />
-                </div>
-              </div>
-              <p className="lg-hint m-0 mt-3 [overflow-wrap:anywhere]">
-                {t.optOverride(<code>lg cx --opt passthrough</code>)} · <code>/p/&lt;id&gt;@passthrough</code>
-              </p>
-            </Disclosure>
-          )}
-        </Card>
-      </div>
-
       <div>
         <div className="mb-2 flex flex-wrap items-center justify-between gap-2 px-0.5">
           <div className="min-w-0">
@@ -549,13 +360,6 @@ lg oc --provider gemini --opt passthrough`;
           ))}
         </div>
       </div>
-
-      <Disclosure
-        head={<span className="text-[12.5px] font-semibold text-fg">{t.sdkTitle}</span>}
-        meta={<span className="font-sans">{t.sdkSub}</span>}
-      >
-        <CodeBlock code={sdkSnippet} language="sh" maxHeight={null} />
-      </Disclosure>
 
       <ProviderEditor
         target={editor}

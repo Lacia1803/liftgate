@@ -33,3 +33,10 @@ pkg-fmt = "zip"
 [dependencies]
 liftgate-tui = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+
+[dev-dependencies]
+serde_json.workspace = true
+uuid.workspace = true
+
+[target.'cfg(unix)'.dev-dependencies]
+libc.workspace = true

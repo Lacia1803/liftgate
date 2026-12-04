@@ -3,12 +3,12 @@
 use std::ffi::OsString;
 use std::path::PathBuf;
 
-use liftgate_harness::merge_endpoint_no_proxy;
 use liftgate_harness::pi::{
     PI_EPHEMERAL_API_KEY_ENV, PI_PROVIDER_ID, PiInvocationKind, build_pi_provider_extension_ts,
     classify_pi_invocation, pi_args_specify_model, pi_args_specify_provider,
     pi_args_specify_tools_or_disable_extensions, pi_explicit_model_includes_provider,
 };
+use liftgate_proxy_env::merge_endpoint_no_proxy;
 
 use crate::cli::{PLACEHOLDER_API_KEY, PiArgs, normalize_optional_api_key};
 use crate::config_sync::{HarnessSyncParams, resolve_fast_model, strip_agy_provider_prefix};

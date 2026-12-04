@@ -214,9 +214,13 @@ pub struct CodexArgs {
     #[arg(long)]
     pub restart_app: bool,
 
-    /// Use a disposable Electron `--user-data-dir` deleted on exit instead of `~/.liftgate/desktop/codex-app-isolated` (used with `--app`).
+    /// Discard this Codex App session's history and Electron profile on exit.
     #[arg(long)]
     pub ephemeral: bool,
+
+    /// Reopen a surviving Codex App profile by the ID shown under Launchers in the dashboard.
+    #[arg(long, requires = "app", conflicts_with = "ephemeral")]
+    pub history_profile: Option<uuid::Uuid>,
 
     /// Wait in the foreground until Codex App closes instead of spawning a detached cleanup watcher (used with `--app`).
     #[arg(short = 'w', long)]
@@ -252,6 +256,7 @@ impl CodexArgs {
             app: false,
             restart_app: false,
             ephemeral: false,
+            history_profile: None,
             wait: false,
             codex_bin: std::env::var_os("CODEX_BIN")
                 .filter(|s| !s.is_empty())
@@ -310,9 +315,13 @@ pub struct CodexAppArgs {
     #[arg(long)]
     pub restart_app: bool,
 
-    /// Use a disposable Electron `--user-data-dir` wiped on exit instead of `~/.liftgate/desktop/codex-app-isolated`.
+    /// Discard this Codex App session's history and Electron profile on exit.
     #[arg(long)]
     pub ephemeral: bool,
+
+    /// Reopen a surviving Codex App profile by the ID shown under Launchers in the dashboard.
+    #[arg(long, conflicts_with = "ephemeral")]
+    pub history_profile: Option<uuid::Uuid>,
 
     /// Wait in the foreground until Codex App closes instead of spawning a detached cleanup watcher.
     #[arg(short = 'w', long)]
@@ -331,6 +340,30 @@ pub struct CodexAppArgs {
     pub passthrough_args: Vec<String>,
 }
 
+impl From<CodexArgs> for CodexAppArgs {
+    fn from(args: CodexArgs) -> Self {
+        Self {
+            listen: args.listen,
+            remote: args.remote,
+            api_key: args.api_key,
+            provider: args.provider,
+            opt: args.opt,
+            model: args.model,
+            no_bypass: args.no_bypass,
+            code_mode: args.code_mode,
+            code_mode_only: args.code_mode_only,
+            no_code_mode: args.no_code_mode,
+            restart_app: args.restart_app,
+            ephemeral: args.ephemeral,
+            history_profile: args.history_profile,
+            wait: args.wait,
+            codex_app_bin: args.codex_app_bin,
+            codex_bin: None,
+            passthrough_args: args.passthrough_args,
+        }
+    }
+}
+
 impl CodexAppArgs {
     #[must_use]
     pub fn default_interactive() -> Self {
@@ -347,6 +380,7 @@ impl CodexAppArgs {
             no_code_mode: false,
             restart_app: false,
             ephemeral: false,
+            history_profile: None,
             wait: false,
             codex_app_bin: std::env::var_os("CODEX_APP_BIN")
                 .filter(|s| !s.is_empty())

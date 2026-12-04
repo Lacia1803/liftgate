@@ -19,13 +19,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use flate2::read::GzDecoder;
+use liftgate_executable_path::{canonicalize_clean, split_expanded_path_var};
+use liftgate_proxy_env::{OUTBOUND_PROXY_ENV_KEYS, merge_loopback_no_proxy};
 use liftgate_server::{
     acp_client::{BinarySwapGuard, LiveAcpClient},
-    platform::{
-        CLIENT_ENV_VARS_TO_STRIP, OUTBOUND_PROXY_ENV_KEYS, canonicalize_clean,
-        configure_acp_child_env, detect_system_proxy_url, merge_loopback_no_proxy,
-        split_expanded_path_var,
-    },
+    platform::{CLIENT_ENV_VARS_TO_STRIP, configure_acp_child_env, detect_system_proxy_url},
     session_pool::SessionPool,
     telemetry::TelemetryHub,
 };

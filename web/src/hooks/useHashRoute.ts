@@ -10,6 +10,9 @@ export const VIEW_IDS = [
   "sessions",
   "models",
   "providers",
+  "routing",
+  "optimization",
+  "launchers",
   "diagnostics",
 ] as const;
 

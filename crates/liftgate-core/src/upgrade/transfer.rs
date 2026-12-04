@@ -534,14 +534,7 @@ async fn download_https_fallback(
         } else {
             cmd.env_remove("LG_UPG_PROXY");
             if force_direct_when_no_proxy {
-                for k in [
-                    "HTTP_PROXY",
-                    "http_proxy",
-                    "HTTPS_PROXY",
-                    "https_proxy",
-                    "ALL_PROXY",
-                    "all_proxy",
-                ] {
+                for &k in liftgate_proxy_env::OUTBOUND_PROXY_ENV_KEYS {
                     cmd.env_remove(k);
                 }
             }
@@ -605,14 +598,7 @@ async fn download_https_fallback(
             if let Some(p) = proxy.map(str::trim).filter(|s| !s.is_empty()) {
                 cmd.env("https_proxy", p).env("HTTPS_PROXY", p);
             } else if force_direct_when_no_proxy {
-                for k in [
-                    "HTTP_PROXY",
-                    "http_proxy",
-                    "HTTPS_PROXY",
-                    "https_proxy",
-                    "ALL_PROXY",
-                    "all_proxy",
-                ] {
+                for &k in liftgate_proxy_env::OUTBOUND_PROXY_ENV_KEYS {
                     cmd.env_remove(k);
                 }
             }

@@ -2,18 +2,18 @@ use std::path::PathBuf;
 use std::sync::{Arc, atomic::AtomicBool};
 use std::time::Duration;
 
+use liftgate_executable_path::{canonicalize_clean, resolve_agy_binary};
 use liftgate_server::{
     acp_client::{LiveAcpClient, LiveAcpConfig},
     agy_instances::{AgyBackendFactory, AgyBackendPool, build_agy_extra_args, ensure_instance_dir},
     context_capture::ContextCaptureConfig,
     error::AcpError,
     job::install_panic_cleanup_hook as install_server_panic_hook,
-    platform::{
-        canonicalize_clean, prepare_isolated_session_cwd, resolve_agy_binary,
-        wait_for_shutdown_signal,
-    },
+    platform::{prepare_isolated_session_cwd, wait_for_shutdown_signal},
     provider_runtime::ProviderRuntimeRegistry,
-    routes::{AdminShutdownHandle, AppState, EmbeddedUiAsset, build_router, serve_router},
+    routes::{
+        AdminShutdownHandle, AppState, EmbeddedUiAsset, build_router_with_launchers, serve_router,
+    },
     session_pool::SessionPool,
     telemetry::{CacheTelemetryConfig, TelemetryConfig, TelemetryHub},
     tool_calls::ToolCallLimits,
@@ -24,10 +24,14 @@ use tokio::net::TcpListener;
 use tokio::task::JoinSet;
 
 use crate::cli::{ServeArgs, normalize_optional_api_key};
+use crate::daemon::{
+    registration::{INITIALIZATION_TIMEOUT, ManagedLaunch},
+    serve_args_from_daemon_state,
+};
 use crate::error::CliError;
 use crate::state::{
-    StatePaths, format_connect_url, resolve_effective_agy_auto_update, resolve_effective_agy_bin,
-    resolve_effective_agy_proxy, resolve_effective_capture_full_context,
+    DaemonPhase, StatePaths, format_connect_url, resolve_effective_agy_auto_update,
+    resolve_effective_agy_bin, resolve_effective_agy_proxy, resolve_effective_capture_full_context,
     resolve_effective_lg_auto_update, resolve_effective_low_cache_capture_payload,
     resolve_effective_low_cache_threshold_bps, resolve_effective_max_context_capture_mib,
     resolve_effective_max_context_captures, resolve_effective_max_low_cache_records,
@@ -135,6 +139,41 @@ pub async fn run_serve_with_hook(
     args: ServeArgs,
     on_ready: Option<&(dyn Fn(&ServeReadyInfo) + Send + Sync)>,
 ) -> Result<(), CliError> {
+    serve(state_paths, args, on_ready, None).await
+}
+
+/// A managed child claims its reservation before binding and retains the owner lock
+/// through shutdown. The launching terminal can disconnect at any point.
+pub async fn run_managed_serve(paths: &StatePaths) -> Result<(), CliError> {
+    let mut launch = ManagedLaunch::claim(paths).await?;
+    let mut args = serve_args_from_daemon_state(&launch.state);
+    args.agy_proxy = Some(
+        launch
+            .state
+            .agy_proxy
+            .clone()
+            .unwrap_or_else(|| "off".to_owned()),
+    );
+    let (ready, initialized) = tokio::sync::oneshot::channel();
+    let server = serve(paths, args, None, Some((&mut launch, ready)));
+    tokio::pin!(server);
+    tokio::select! {
+        biased;
+        () = wait_for_shutdown_signal() => Ok(()),
+        result = &mut server => result,
+        initialized = tokio::time::timeout(INITIALIZATION_TIMEOUT, initialized) => {
+            let _ = initialized.map_err(|_| CliError::DaemonInitTimeout)?;
+            server.await
+        }
+    }
+}
+
+async fn serve(
+    state_paths: &StatePaths,
+    args: ServeArgs,
+    on_ready: Option<&(dyn Fn(&ServeReadyInfo) + Send + Sync)>,
+    mut managed: Option<(&mut ManagedLaunch, tokio::sync::oneshot::Sender<()>)>,
+) -> Result<(), CliError> {
     let default_model = ModelId::try_new(&args.default_model)?;
     let acp_mode = AcpModeId::try_new(&args.acp_mode)?;
     let limits = GatewayLimits::try_new(
@@ -185,7 +224,11 @@ pub async fn run_serve_with_hook(
     );
     let allow_missing_agy = provider_registry.config_snapshot().active_provider.as_str() != "agy"
         || std::env::var(ENV_ALLOW_NO_AGY).as_deref() == Ok("1");
-    let maybe_binary_path = resolve_effective_agy_bin(args.agy_bin, &settings);
+    let maybe_binary_path = if managed.is_some() {
+        args.agy_bin
+    } else {
+        resolve_effective_agy_bin(args.agy_bin, &settings)
+    };
     if maybe_binary_path.is_none() && !allow_missing_agy {
         return Err(CliError::AgyBinaryNotFound);
     }
@@ -214,6 +257,10 @@ pub async fn run_serve_with_hook(
     } else {
         None
     };
+
+    if let Some((launch, _)) = &mut managed {
+        launch.publish(state_paths, DaemonPhase::Starting)?;
+    }
 
     tracing::info!(
         listen = %args.listen,
@@ -398,7 +445,14 @@ pub async fn run_serve_with_hook(
         admin_shutdown,
     };
 
-    let router = build_router(app_state.clone());
+    let launcher_paths = state_paths.clone();
+    let router = build_router_with_launchers(app_state.clone(), move |local_titles| {
+        crate::desktop::launcher_storage(&launcher_paths, local_titles)
+            .inspect_err(|error| {
+                tracing::warn!(%error, "failed to inspect launcher data directories");
+            })
+            .ok()
+    });
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
     let mut bg_tasks = JoinSet::new();
 
@@ -481,6 +535,11 @@ pub async fn run_serve_with_hook(
         });
     }
 
+    if let Some((launch, ready)) = managed {
+        launch.publish(state_paths, DaemonPhase::Ready)?;
+        let _ = ready.send(());
+    }
+
     tracing::info!(
         dashboard_url = %format!("http://{}/", args.listen),
         telemetry_url = %format!("http://{}/api/telemetry/snapshot", args.listen),
@@ -517,7 +576,7 @@ pub async fn run_serve_with_hook(
     }
 
     if let Some(extra_listener) = ui_listener {
-        let ui_router = build_router(app_state.clone());
+        let ui_router = router.clone();
         let mut ui_stop_rx = stop_rx.clone();
         bg_tasks.spawn(async move {
             let _ = serve_router(extra_listener, ui_router, async move {

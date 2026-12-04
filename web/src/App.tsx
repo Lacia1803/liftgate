@@ -10,6 +10,9 @@ import {
   Library,
   Menu,
   Network,
+  FolderOpen,
+  Route,
+  SlidersHorizontal,
   PanelLeftClose,
   PanelLeftOpen,
   Play,
@@ -34,6 +37,9 @@ import { ContextView } from "@/views/Context";
 import { DiagnosticsView } from "@/views/Diagnostics";
 import { ModelsView } from "@/views/Models";
 import { OverviewView } from "@/views/Overview";
+import { RoutingView } from "@/views/Routing";
+import { OptimizationView } from "@/views/Optimization";
+import { LaunchersView } from "@/views/Launchers";
 import { ProvidersView } from "@/views/Providers";
 import { SessionsView } from "@/views/Sessions";
 import { ToolCallsView } from "@/views/ToolCalls";
@@ -62,6 +68,9 @@ const NAV: ReadonlyArray<{ group: "observe" | "infra"; items: ReadonlyArray<NavI
     group: "infra",
     items: [
       { id: "providers", icon: Network },
+      { id: "routing", icon: Route },
+      { id: "optimization", icon: SlidersHorizontal },
+      { id: "launchers", icon: FolderOpen },
       { id: "sessions", icon: Layers },
       { id: "models", icon: Sparkles },
       { id: "diagnostics", icon: Terminal },
@@ -305,6 +314,9 @@ export function App(): React.JSX.Element {
           {view === "cache" && <CacheView arg={arg} navigate={navigate} />}
           {view === "sessions" && <SessionsView arg={arg} navigate={navigate} />}
           {view === "models" && <ModelsView onProbe={openProbe} onEditPrices={() => navigate("usage")} />}
+          {view === "launchers" && <LaunchersView />}
+          {view === "routing" && <RoutingView />}
+          {view === "optimization" && <OptimizationView />}
           {view === "providers" && <ProvidersView />}
           {view === "diagnostics" && <DiagnosticsView onOpenProviders={() => navigate("providers")} />}
         </main>

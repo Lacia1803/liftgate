@@ -38,7 +38,9 @@ pub(super) async fn spawn_desktop_application(
             #[cfg(windows)]
             let _inherit_guard = crate::daemon::StdioInheritGuard::suspend_current();
 
-            let child = cmd
+            // Dropping a std Child leaves a zombie on Unix while lg --wait is alive.
+            // Tokio reaps the child on SIGCHLD even after its handle is dropped.
+            let child = tokio::process::Command::from(cmd)
                 .spawn()
                 .map_err(|source| CliError::DesktopAppLaunchFailed {
                     app: kind.display_name(),
@@ -49,7 +51,7 @@ pub(super) async fn spawn_desktop_application(
                 })?;
             #[cfg(windows)]
             drop(_inherit_guard);
-            Some(child.id())
+            child.id()
         }
         #[cfg(windows)]
         DesktopAppBinary::WindowsMsix {

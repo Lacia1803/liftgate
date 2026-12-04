@@ -3,11 +3,11 @@
 use std::ffi::OsString;
 use std::path::PathBuf;
 
-use liftgate_harness::merge_endpoint_no_proxy;
 use liftgate_harness::omp::{
     OmpInvocationKind, classify_omp_invocation, collect_existing_omp_extensions,
     merge_omp_config_files_env,
 };
+use liftgate_proxy_env::merge_endpoint_no_proxy;
 
 use crate::cli::{OmpArgs, PLACEHOLDER_API_KEY, normalize_optional_api_key};
 use crate::config_sync::{

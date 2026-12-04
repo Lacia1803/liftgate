@@ -365,25 +365,10 @@ pub async fn run_top(state_paths: &StatePaths, args: TopArgs) -> Result<(), CliE
                         worker_key.as_deref(),
                     ) {
                         Ok(resolved) => match resolved.client.set_vision_offload(None).await {
-                            Ok(enabled) => {
-                                if !resolved.is_remote {
-                                    if let Ok(mut settings) = worker_paths.read_settings() {
-                                        settings.vision_offload = enabled;
-                                        let _ = worker_paths.write_settings(&settings);
-                                    }
-                                    if let (Some(mut d), Some(addr)) =
-                                        (resolved.daemon, resolved.listen_opt)
-                                        && d.listen == addr
-                                    {
-                                        d.vision_offload = enabled;
-                                        let _ = worker_paths.write_daemon(&d);
-                                    }
-                                }
-                                Ok(format!(
-                                    "Vision offload (>=300k ephemeral sub-session): {}",
-                                    if enabled { "ON" } else { "OFF" }
-                                ))
-                            }
+                            Ok(enabled) => Ok(format!(
+                                "Vision offload (>=300k ephemeral sub-session): {}",
+                                if enabled { "ON" } else { "OFF" }
+                            )),
                             Err(err) => Err(TuiActionError::Cli(err)),
                         },
                         Err(err) => Err(TuiActionError::Cli(err)),
@@ -397,25 +382,10 @@ pub async fn run_top(state_paths: &StatePaths, args: TopArgs) -> Result<(), CliE
                         worker_key.as_deref(),
                     ) {
                         Ok(resolved) => match resolved.client.set_mcp_tool_bridge(None).await {
-                            Ok(enabled) => {
-                                if !resolved.is_remote {
-                                    if let Ok(mut settings) = worker_paths.read_settings() {
-                                        settings.mcp_tool_bridge = enabled;
-                                        let _ = worker_paths.write_settings(&settings);
-                                    }
-                                    if let (Some(mut d), Some(addr)) =
-                                        (resolved.daemon, resolved.listen_opt)
-                                        && d.listen == addr
-                                    {
-                                        d.mcp_tool_bridge = enabled;
-                                        let _ = worker_paths.write_daemon(&d);
-                                    }
-                                }
-                                Ok(format!(
-                                    "MCP Tool Bridge (loopback suspension): {}",
-                                    if enabled { "ON" } else { "OFF" }
-                                ))
-                            }
+                            Ok(enabled) => Ok(format!(
+                                "MCP Tool Bridge (loopback suspension): {}",
+                                if enabled { "ON" } else { "OFF" }
+                            )),
                             Err(err) => Err(TuiActionError::Cli(err)),
                         },
                         Err(err) => Err(TuiActionError::Cli(err)),

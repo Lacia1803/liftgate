@@ -8,7 +8,7 @@ pub use liftgate_auto_update::{
     AutoUpdateLedger, FleetSwitchSnapshot, HarnessAutoUpdateSettings, TargetAutoUpdateRecord,
 };
 use liftgate_auto_update::{LedgerError, read_ledger_file, write_ledger_file_atomic};
-use liftgate_server::platform::{canonicalize_clean, is_executable_file, resolve_agy_binary};
+use liftgate_executable_path::{canonicalize_clean, is_executable_file, resolve_agy_binary};
 use liftgate_types::config::{
     AutoUpdateIntervalMins, AutoUpdateTarget, CacheHitThresholdBps, ContextCaptureDiskMib,
     ContextCaptureRecordLimit, DEFAULT_CHANNEL_CAPACITY, DEFAULT_MAX_BODY_BYTES,
@@ -229,13 +229,13 @@ impl StatePaths {
     pub fn ensure_desktop_journals_dir(&self) -> Result<PathBuf, CliError> {
         let dir = self.desktop_journals_dir();
         ensure_private_dir(&dir)?;
-        Ok(canonicalize_clean(&dir))
+        dunce::canonicalize(&dir).map_err(|source| CliError::StateIo { path: dir, source })
     }
 
     pub fn ensure_desktop_sessions_dir(&self) -> Result<PathBuf, CliError> {
         let dir = self.desktop_dir().join("sessions");
         ensure_private_dir(&dir)?;
-        Ok(canonicalize_clean(&dir))
+        dunce::canonicalize(&dir).map_err(|source| CliError::StateIo { path: dir, source })
     }
 
     pub fn prepare_log_file_for_spawn(&self) -> Result<File, CliError> {
@@ -798,9 +798,29 @@ pub fn resolve_effective_agy_bin(
     })
 }
 
+/// Records whether the child has claimed the launch and finished initialization.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DaemonPhase {
+    /// Older releases recorded only fully initialized daemons.
+    #[default]
+    Legacy,
+    Launching,
+    Starting,
+    Ready,
+}
+
+impl DaemonPhase {
+    pub(crate) fn is_starting(self) -> bool {
+        matches!(self, Self::Launching | Self::Starting)
+    }
+}
+
 /// Persisted metadata describing a background `liftgate` daemon managed via `~/.liftgate/daemon.json`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DaemonState {
+    #[serde(default)]
+    pub phase: DaemonPhase,
     pub pid: u32,
     pub listen: SocketAddr,
     #[serde(default)]

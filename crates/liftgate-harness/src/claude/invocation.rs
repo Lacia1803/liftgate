@@ -1,7 +1,5 @@
 //! Claude Code CLI invocation classification, environment builders, and session alias rewriting.
 
-use std::ffi::OsString;
-
 use liftgate_types::config::DEFAULT_TURN_TIMEOUT_SECS;
 
 use crate::args_util::slice_before_double_dash;
@@ -135,69 +133,4 @@ pub fn build_claude_gateway_env_pairs(
     (env_set, env_remove)
 }
 
-pub fn rewrite_claude_session_aliases(child_args: &mut Vec<OsString>) {
-    let is_alias = matches!(
-        child_args.first().and_then(|s| s.to_str()),
-        Some("resume" | "continue" | "fork")
-    );
-    if !is_alias {
-        return;
-    }
-    let tail = child_args.split_off(1);
-    let first_owned = child_args.pop().unwrap_or_default();
-    let Some(first) = first_owned.to_str() else {
-        return;
-    };
-    let second = tail.first().and_then(|s| s.to_str());
-    match first {
-        "resume" => match second {
-            Some("-h" | "--help") => {
-                child_args.extend(tail);
-            }
-            Some("--last") => {
-                child_args.push(OsString::from("--continue"));
-                if let Some(after_last) = tail.get(1..) {
-                    child_args.extend_from_slice(after_last);
-                }
-            }
-            _ => {
-                child_args.push(OsString::from("--resume"));
-                child_args.extend(tail);
-            }
-        },
-        "continue" => {
-            if !matches!(second, Some("-h" | "--help")) {
-                child_args.push(OsString::from("--continue"));
-            }
-            child_args.extend(tail);
-        }
-        "fork" => match second {
-            Some("-h" | "--help") => {
-                child_args.extend(tail);
-            }
-            Some("--last") => {
-                child_args.push(OsString::from("--continue"));
-                child_args.push(OsString::from("--fork-session"));
-                if let Some(after_last) = tail.get(1..) {
-                    child_args.extend_from_slice(after_last);
-                }
-            }
-            Some(target) if !target.starts_with('-') => {
-                child_args.push(OsString::from("--resume"));
-                if let Some(first_tail) = tail.first() {
-                    child_args.push(first_tail.clone());
-                }
-                child_args.push(OsString::from("--fork-session"));
-                if let Some(after_target) = tail.get(1..) {
-                    child_args.extend_from_slice(after_target);
-                }
-            }
-            _ => {
-                child_args.push(OsString::from("--resume"));
-                child_args.push(OsString::from("--fork-session"));
-                child_args.extend(tail);
-            }
-        },
-        _ => {}
-    }
-}
+pub use liftgate_session_aliases::rewrite_claude_session_aliases;

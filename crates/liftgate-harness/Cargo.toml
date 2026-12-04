@@ -11,8 +11,10 @@ repository.workspace = true
 default = []
 
 [dependencies]
+liftgate-proxy-env.workspace = true
+liftgate-executable-path.workspace = true
+liftgate-session-aliases.workspace = true
 liftgate-types = { workspace = true }
-dunce = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }

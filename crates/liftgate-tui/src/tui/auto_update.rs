@@ -133,7 +133,7 @@ impl liftgate_auto_update_tui::AutoUpdateTuiController for CoreAutoUpdateTuiCont
     async fn run_all_enabled(
         &self,
     ) -> Result<Vec<liftgate_auto_update::SingleTargetRunResult>, String> {
-        let run_args = liftgate_core::cli::AutoUpdateRunArgs::default();
+        let run_args = liftgate_cli_args::AutoUpdateRunArgs::default();
         liftgate_core::auto_update::execute_manual_auto_update_run(&self.state_paths, &run_args)
             .await
             .map_err(|e| e.display_chain())

@@ -45,6 +45,7 @@ fn tail_file_lines_returns_requested_suffix() {
 fn managed_daemon_api_key_takes_precedence_over_ambient_env_unless_explicitly_overridden() {
     let listen: SocketAddr = "127.0.0.1:18789".parse().unwrap();
     let daemon = DaemonState {
+        phase: Default::default(),
         pid: std::process::id(),
         listen,
         ui_listen: None,
@@ -92,6 +93,7 @@ fn managed_daemon_api_key_takes_precedence_over_ambient_env_unless_explicitly_ov
 #[test]
 fn serve_args_from_daemon_state_preserves_custom_paths_and_limits() {
     let daemon = DaemonState {
+        phase: Default::default(),
         pid: 99,
         listen: "127.0.0.1:18790".parse().unwrap(),
         ui_listen: Some("127.0.0.1:18791".parse().unwrap()),
@@ -234,6 +236,7 @@ async fn reuses_healthy_daemon_before_requiring_discoverable_agy_binary() {
     });
 
     let daemon = DaemonState {
+        phase: Default::default(),
         pid: std::process::id(),
         listen: addr,
         ui_listen: None,

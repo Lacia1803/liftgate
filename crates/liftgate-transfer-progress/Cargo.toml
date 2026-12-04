@@ -1,0 +1,11 @@
+[package]
+name = "liftgate-transfer-progress"
+description = "Progress snapshots, transfer rate and ETA calculation for Liftgate installers"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+serde.workspace = true

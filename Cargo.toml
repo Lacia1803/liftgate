@@ -24,16 +24,24 @@ members = [
     "crates/liftgate-agy-instances",
     "crates/liftgate-provider-quota",
     "crates/liftgate-harness",
+    "crates/liftgate-launcher-history",
     "crates/liftgate-auto-update",
     "crates/liftgate-auto-update-tui",
     "crates/liftgate-server",
+    "crates/liftgate-session-aliases",
+    "crates/liftgate-executable-path",
+    "crates/liftgate-display-format",
+    "crates/liftgate-proxy-env",
+    "crates/liftgate-transfer-progress",
+    "crates/liftgate-config-defaults",
+    "crates/liftgate-cli-args",
     "crates/liftgate-core",
     "crates/liftgate-tui",
     "crates/liftgate",
 ]
 
 [workspace.package]
-version = "0.3.16"
+version = "0.3.18"
 edition = "2024"
 rust-version = "1.100.0"
 license = "MIT OR Apache-2.0"
@@ -63,10 +71,18 @@ liftgate-provider-http = { path = "crates/liftgate-provider-http", default-featu
 liftgate-provider-registry = { path = "crates/liftgate-provider-registry", default-features = false }
 liftgate-agy-instances = { path = "crates/liftgate-agy-instances", default-features = false }
 liftgate-provider-quota = { path = "crates/liftgate-provider-quota", default-features = false }
+liftgate-launcher-history = { path = "crates/liftgate-launcher-history" }
 liftgate-harness = { path = "crates/liftgate-harness", default-features = false }
 liftgate-auto-update = { path = "crates/liftgate-auto-update", default-features = false }
 liftgate-auto-update-tui = { path = "crates/liftgate-auto-update-tui", default-features = false }
 liftgate-server = { path = "crates/liftgate-server", default-features = false }
+liftgate-session-aliases = { path = "crates/liftgate-session-aliases" }
+liftgate-executable-path = { path = "crates/liftgate-executable-path" }
+liftgate-display-format = { path = "crates/liftgate-display-format" }
+liftgate-proxy-env = { path = "crates/liftgate-proxy-env" }
+liftgate-transfer-progress = { path = "crates/liftgate-transfer-progress" }
+liftgate-config-defaults = { path = "crates/liftgate-config-defaults" }
+liftgate-cli-args = { path = "crates/liftgate-cli-args" }
 liftgate-core = { path = "crates/liftgate-core", default-features = false }
 liftgate-tui = { path = "crates/liftgate-tui", default-features = false }
 

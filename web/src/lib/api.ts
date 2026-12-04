@@ -86,6 +86,20 @@ function parseProbeFailure(body: string): ProviderProbeFailure | null {
   return null;
 }
 
+export interface LauncherInventory {
+  command_prefix: string;
+  directories: LauncherStorage[];
+  more_profiles: boolean;
+}
+
+export interface LauncherStorage {
+  recent?: { id: string; thread_name: string }[] | null;
+  launcher: string;
+  profile_id: string | null;
+  path: string;
+  present: boolean;
+}
+
 export interface GatewayClient {
   /** True when the data is synthetic (dev demo mode). */
   readonly demo: boolean;
@@ -128,6 +142,8 @@ export interface GatewayClient {
   contextCaptureDetail(taskId: string): Promise<ContextCaptureDetailResponse>;
   updateContextCapture(update: ContextCaptureConfigUpdate): Promise<ContextCaptureSummary>;
   clearContextCaptures(): Promise<ContextCaptureSummary>;
+
+  launchers(): Promise<LauncherInventory>;
 
   /** Everything recorded, or only the usage within `range`. */
   usage(range?: UsageRange): Promise<UsageResponse>;
@@ -334,6 +350,10 @@ export class HttpGatewayClient implements GatewayClient {
         ? `/api/telemetry/usage?from=${Math.floor(range.from)}&to=${Math.floor(range.to)}`
         : "/api/telemetry/usage",
     );
+  }
+
+  launchers(): Promise<LauncherInventory> {
+    return this.request("/api/telemetry/launchers", { headers: { "X-Liftgate-Client": "dashboard" } });
   }
 
   quota(options: { provider?: string; refresh?: boolean } = {}): Promise<QuotaReport> {

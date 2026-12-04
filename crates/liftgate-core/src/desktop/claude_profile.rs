@@ -149,9 +149,7 @@ pub(super) fn restore_claude_desktop_backups(backups: &[ClaudePathSetBackup]) {
         }
 
         // Step 2: Restore `_meta.json` while preserving any third-party entries added concurrently.
-        if !backup.meta_existed {
-            let _ = fs::remove_file(&backup.paths.meta_path);
-        } else if let Ok(mut meta_obj) = read_json_object_or_empty(&backup.paths.meta_path) {
+        if let Ok(mut meta_obj) = read_json_object_or_empty(&backup.paths.meta_path) {
             if !backup.had_prior_liftgate_entry
                 && let Some(Value::Array(entries)) = meta_obj.get_mut("entries")
             {
@@ -159,32 +157,39 @@ pub(super) fn restore_claude_desktop_backups(backups: &[ClaudePathSetBackup]) {
                     e.get("id").and_then(Value::as_str) != Some(LIFTGATE_CLAUDE_3P_PROFILE_ID)
                 });
             }
-            match &backup.prior_applied_id {
-                Some(prev) => {
-                    meta_obj.insert("appliedId".to_owned(), prev.clone());
-                }
-                None => {
-                    meta_obj.remove("appliedId");
+            if meta_obj.get("appliedId").and_then(Value::as_str)
+                == Some(LIFTGATE_CLAUDE_3P_PROFILE_ID)
+            {
+                match &backup.prior_applied_id {
+                    Some(prev) => {
+                        meta_obj.insert("appliedId".to_owned(), prev.clone());
+                    }
+                    None => {
+                        meta_obj.remove("appliedId");
+                    }
                 }
             }
-            let _ = write_json_object_atomic(&backup.paths.meta_path, &meta_obj, false);
+            if !backup.meta_existed
+                && meta_obj
+                    .get("entries")
+                    .and_then(Value::as_array)
+                    .is_some_and(Vec::is_empty)
+            {
+                meta_obj.remove("entries");
+            }
+            if !backup.meta_existed && meta_obj.is_empty() {
+                let _ = fs::remove_file(&backup.paths.meta_path);
+            } else {
+                let _ = write_json_object_atomic(&backup.paths.meta_path, &meta_obj, false);
+            }
         }
 
         if !backup.config_library_existed {
             let _ = remove_dir_if_empty(&backup.paths.config_library_dir);
         }
 
-        // Step 3: Restore `Claude-3p` config or remove newly created `Claude-3p` tree.
-        if !backup.threep_dir_existed {
-            // Set safe `1p` fallback first in case a background OS indexer briefly holds a lock.
-            let _ = patch_json_key_atomic(
-                &backup.paths.threep_config_path,
-                "deploymentMode",
-                Some(json!("1p")),
-                false,
-            );
-            remove_dir_all_best_effort(&backup.paths.threep_dir);
-        } else if !backup.threep_config_existed {
+        // Claude writes conversations and preferences here even on a first launch.
+        if !backup.threep_config_existed {
             restore_or_unlink_new_config_file(&backup.paths.threep_config_path, "deploymentMode");
         } else {
             let _ = patch_json_key_atomic(
@@ -193,6 +198,10 @@ pub(super) fn restore_claude_desktop_backups(backups: &[ClaudePathSetBackup]) {
                 backup.prior_threep_deployment_mode.clone(),
                 false,
             );
+        }
+
+        if !backup.threep_dir_existed {
+            let _ = remove_dir_if_empty(&backup.paths.threep_dir);
         }
 
         // Step 4: Surgically restore `Claude/claude_desktop_config.json`, preserving any
@@ -235,7 +244,7 @@ pub fn force_restore_claude_desktop_sessions(state_paths: &StatePaths) -> Result
         if let Ok(journal) = read_journal_file(&path)
             && journal.kind == DesktopKind::ClaudeDesktop
         {
-            cleanup_session_journal(&path, &journal);
+            cleanup_session_journal(&path, &journal)?;
             count = count.saturating_add(1);
         }
     }

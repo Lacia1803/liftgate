@@ -27,6 +27,7 @@ const MANAGED_CODEX_ROOT_KEYS: &[&str] = &[
 ];
 
 const ISOLATED_CODEX_APP_EXTRA_ROOT_KEYS: &[&str] = &[
+    "sqlite_home",
     "cli_auth_credentials_store",
     "forced_login_method",
     "forced_chatgpt_workspace_id",

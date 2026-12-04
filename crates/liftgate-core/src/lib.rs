@@ -7,13 +7,13 @@
 
 pub mod agy_manager;
 pub mod auto_update;
-pub mod cli;
+pub use liftgate_cli_args as cli;
 pub mod client;
 pub mod config_sync;
 pub mod daemon;
 pub mod desktop;
 pub mod error;
-pub mod format;
+pub use liftgate_display_format as format;
 pub mod harness;
 pub mod provider_cmd;
 pub mod route_cmd;

@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
 #[cfg(not(target_os = "macos"))]
-use liftgate_server::platform::{is_executable_file, split_expanded_path_var};
+use liftgate_executable_path::{is_executable_file, split_expanded_path_var};
 
 use crate::error::CliError;
 use crate::state::StatePaths;

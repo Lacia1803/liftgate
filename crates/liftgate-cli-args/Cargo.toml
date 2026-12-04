@@ -1,0 +1,15 @@
+[package]
+name = "liftgate-cli-args"
+description = "Command-line arguments, harness argument forwarding and shell completions for Liftgate"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+clap.workspace = true
+clap_complete.workspace = true
+liftgate-session-aliases.workspace = true
+liftgate-config-defaults.workspace = true
+uuid.workspace = true

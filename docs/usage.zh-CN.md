@@ -136,7 +136,7 @@ lg pi --list-models                         # 查看注册在 Liftgate 临时 `a
 
 # 全平台桌面客户端（适配 Windows MSIX/Squirrel/独立安装、macOS .app、Linux .deb/Flatpak/AppImage）
 lg codex-app                                # 短别名 `lg cxa` 或 `lg cx --app`（隔离 CODEX_HOME + --user-data-dir）
-lg codex-app --ephemeral                    # 使用一次性 Electron Profile，关闭窗口即自动清除
+lg codex-app --ephemeral                    # 使用一次性 Codex 历史和 Electron 配置，关闭窗口即自动清除
 lg claude-desktop                           # 短别名 `lg cd` 或 `lg cc --desktop`（3P 网关会话注入，退出自动无损还原）
 lg claude-desktop --restart-app             # 若 Claude Desktop 已在运行，优雅重启并切入网关
 lg claude-desktop --restore                 # 手动立即执行回滚日志恢复（断电/强杀亦会在下次启动自动恢复）
@@ -148,8 +148,9 @@ lg claude-desktop --restore                 # 手动立即执行回滚日志恢�
 - **Pi（`lg pi` / `lg pi-agent`）**：在 `~/.liftgate/ephemeral/` 生成一次性 TypeScript Provider 扩展并通过 `-e` 加载，网关密钥只以 `LIFTGATE_PI_API_KEY` 注入子进程环境，全程不触碰 `~/.pi/agent/` 与项目 `.pi/`。
 - **DeepSeek Harness（`lg dsh` / `lg deepseek-harness`）**：在 `~/.liftgate/ephemeral/` 生成一次性 Cordis Overlay，以 `--patch <overlay.yml>` 置于 Profile 自身参数之前，网关密钥只放在 `LIFTGATE_DSH_API_KEY` 中，全程不触碰 `$DSH_HOME`（`~/.dsh/`）与项目 `.dsh/`。
 - 注入的环境变量与临时配置目录（位于 `~/.liftgate/ephemeral/`）仅对子进程生效，进程退出时立即自动删除。
-- **Codex App（`lg cxa`）**：在 `~/.liftgate/desktop/sessions/` 下合成独立物理 `CODEX_HOME`（只读合并 `~/.codex/config.toml`，强制设置 `cli_auth_credentials_store = "file"`、`forced_login_method = "api"` 并生成独立 API Key 模式 `auth.json`，绝不混入个人 ChatGPT OAuth 登录态、也绝不触碰 `~/.codex`），同时通过 `--user-data-dir`（`~/.liftgate/desktop/codex-app-isolated`）隔离桌面端数据目录；Windows Microsoft Store MSIX 包通过无窗口容器内启动器（`conhost --headless` + `Invoke-CommandInDesktopPackage -PreventBreakaway`）跨 COM 边界完整注入 `CODEX_HOME`，且不篡改 `HOME` / `USERPROFILE` / `APPDATA`，确保内置终端中的 `git`、`cargo`、`ssh` 完全正常。
-- **Claude Desktop（`lg cd`）**：修改前先写入原子回滚日志（`~/.liftgate/desktop-journals/`），覆盖标准目录、Windows MSIX `LocalCache` 与 Linux Flatpak 沙箱目录注入临时第三方推理配置（`deploymentMode: "3p"`，指向本地 `/claude-desktop` 路由），后台守护进程监听窗口关闭后自动精准还原原始 `deploymentMode` 与 Profile 列表，同时完整保留会话期间新增的 `mcpServers` 或偏好设置。
+- **Codex App（`lg cxa`）**：在当前状态目录复用 `desktop/sessions/codex-app-default/codex-home`，保留会话、归档与工作区记录，每次启动重新生成网关配置（只读合并 `~/.codex/config.toml`，强制设置 `cli_auth_credentials_store = "file"`、`forced_login_method = "api"` 并生成独立 API Key 模式 `auth.json`，绝不混入个人 ChatGPT OAuth 登录态、也绝不触碰 `~/.codex`），同时通过 `--user-data-dir`（`~/.liftgate/desktop/codex-app-isolated`）隔离桌面端数据目录；Windows Microsoft Store MSIX 包通过无窗口容器内启动器（`conhost --headless` + `Invoke-CommandInDesktopPackage -PreventBreakaway`）跨 COM 边界完整注入 `CODEX_HOME`，且不篡改 `HOME` / `USERPROFILE` / `APPDATA`，确保内置终端中的 `git`、`cargo`、`ssh` 完全正常。
+- Dashboard 的「启动器数据」列出网关主机上的数据目录。通过本机回环地址打开网关自带的 Dashboard，同源页面还会展示 Codex CLI 和 Codex App 索引中的最近会话标题。仍在磁盘上的旧目录可以用 `lg cxa --history-profile <ID>` 原地重开。旧版本退出时已经删除的历史无法通过 Liftgate 恢复。
+- **Claude Desktop（`lg cd` 或 `lg ccd`）**：修改前先写入原子回滚日志（`~/.liftgate/desktop-journals/`），覆盖标准目录、Windows MSIX `LocalCache` 与 Linux Flatpak 沙箱目录注入临时第三方推理配置（`deploymentMode: "3p"`，指向本地 `/claude-desktop` 路由），后台守护进程监听窗口关闭后自动精准还原原始 `deploymentMode` 与 Profile 列表，同时保留应用在 3P 目录中写入的对话、偏好设置以及新增的 `mcpServers`。
 - 默认开启全自动免确认模式（Codex 传 `--dangerously-bypass-approvals-and-sandbox`，Claude Code 传 `--dangerously-skip-permissions`）；加 `--no-bypass`（或显式传入权限/沙箱参数）即可保留常规权限确认。
 - 原生子命令与选项无需额外写 `--`：本地管理/查询类子命令（如 `lg cx queue|archive|delete|mcp|plugin|features|-V`、`lg cx resume --help`、`lg cc logs|attach|stop|rm|mcp|plugin|purge|-v`、`lg cc agents --json`）会保持原生子命令位置并直接离线秒开（无需拉起网关）；Liftgate 自身参数（`-m`、`--no-bypass`、`--no-code-mode`、`--code-mode-only` 等）放在原生子命令前或后均可识别。如需完全禁用别名转换并原样透传参数（如查看完整原生帮助 `lg cx -- --help` / `lg cc -- --help`），显式加上 `--` 即可。
 

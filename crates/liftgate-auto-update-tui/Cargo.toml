@@ -11,6 +11,7 @@ repository.workspace = true
 default = []
 
 [dependencies]
+liftgate-display-format.workspace = true
 liftgate-auto-update = { workspace = true }
 liftgate-types = { workspace = true }
 crossterm = { workspace = true }

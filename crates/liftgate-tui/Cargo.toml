@@ -8,13 +8,15 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+liftgate-cli-args.workspace = true
+liftgate-transfer-progress.workspace = true
+liftgate-display-format.workspace = true
 liftgate-auto-update = { workspace = true }
 liftgate-auto-update-tui = { workspace = true }
 liftgate-core = { workspace = true }
 liftgate-server = { workspace = true }
 liftgate-types = { workspace = true }
 clap = { workspace = true }
-clap_complete = { workspace = true }
 comfy-table = { workspace = true }
 crossterm = { workspace = true }
 owo-colors = { workspace = true }

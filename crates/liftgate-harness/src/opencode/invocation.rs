@@ -1,7 +1,5 @@
 //! OpenCode CLI invocation classification, feature flag helpers, and session alias rewriting.
 
-use std::ffi::OsString;
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OpenCodeInvocationKind {
     /// Local/credential/plugin/MCP/upgrade/help/version invocation executed directly without
@@ -97,52 +95,4 @@ pub fn strip_opencode_flag(existing: Option<&str>, flag: &str) -> String {
     items.join(",")
 }
 
-pub fn rewrite_opencode_session_aliases(child_args: &mut Vec<OsString>) {
-    let is_alias = matches!(
-        child_args.first().and_then(|s| s.to_str()),
-        Some("resume" | "continue")
-    );
-    if !is_alias {
-        return;
-    }
-    let tail = child_args.split_off(1);
-    let first_owned = child_args.pop().unwrap_or_default();
-    let Some(first) = first_owned.to_str() else {
-        return;
-    };
-    let second = tail.first().and_then(|s| s.to_str());
-    match first {
-        "continue" => {
-            if !matches!(second, Some("-h" | "--help")) {
-                child_args.push(OsString::from("--continue"));
-            }
-            child_args.extend(tail);
-        }
-        "resume" => match second {
-            Some("-h" | "--help") => {
-                child_args.extend(tail);
-            }
-            None => {
-                child_args.push(OsString::from("--continue"));
-            }
-            Some("--last") => {
-                child_args.push(OsString::from("--continue"));
-                if let Some(after_last) = tail.get(1..) {
-                    child_args.extend_from_slice(after_last);
-                }
-            }
-            Some(target) if !target.starts_with('-') => {
-                child_args.push(OsString::from("--session"));
-                child_args.push(OsString::from(target));
-                if let Some(after_target) = tail.get(1..) {
-                    child_args.extend_from_slice(after_target);
-                }
-            }
-            _ => {
-                child_args.push(OsString::from("--continue"));
-                child_args.extend(tail);
-            }
-        },
-        _ => {}
-    }
-}
+pub use liftgate_session_aliases::rewrite_opencode_session_aliases;

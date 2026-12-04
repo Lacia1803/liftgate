@@ -7,19 +7,18 @@ pub(crate) mod tui;
 pub(crate) mod ui;
 
 use std::ffi::OsString;
-use std::io::{IsTerminal as _, stdin, stdout};
+use std::io::{IsTerminal as _, Write as _, stdin, stdout};
 use std::process::ExitCode;
 
 use clap::{CommandFactory as _, FromArgMatches as _};
+use liftgate_cli_args::{
+    AgyArgs, AgyCommand, AgyInstallArgs, AgyLoginArgs, AgyStatusArgs, AutoUpdateArgs, ClaudeArgs,
+    ClaudeDesktopArgs, Cli, CodexAppArgs, CodexArgs, Commands, ConfigArgs, DoctorArgs, DshArgs,
+    ModelsArgs, OmpArgs, OpencodeArgs, PiArgs, RestartArgs, ServeArgs, StartArgs, TopArgs, UiArgs,
+    UpgradeArgs, invoked_bin_name, normalize_harness_args, write_completions,
+};
 use liftgate_core::{
-    agy_manager, auto_update,
-    cli::{
-        AgyArgs, AgyCommand, AgyInstallArgs, AgyLoginArgs, AgyStatusArgs, AutoUpdateArgs,
-        ClaudeArgs, ClaudeDesktopArgs, Cli, CodexAppArgs, CodexArgs, Commands, ConfigArgs,
-        DoctorArgs, DshArgs, ModelsArgs, OmpArgs, OpencodeArgs, PiArgs, RestartArgs, ServeArgs,
-        StartArgs, TopArgs, UiArgs, UpgradeArgs, invoked_bin_name, normalize_harness_args,
-    },
-    daemon, desktop,
+    agy_manager, auto_update, daemon, desktop,
     error::CliError,
     serve::{self, ServeReadyInfo},
     state::{StatePaths, resolve_effective_agy_bin},
@@ -56,8 +55,10 @@ pub async fn entry() -> ExitCode {
         }
     };
 
-    let is_foreground_server = matches!(parsed.command, Some(Commands::Serve(_)))
-        || (parsed.command.is_none() && !bare_interactive_invocation);
+    let is_foreground_server = matches!(
+        parsed.command,
+        Some(Commands::Serve(_) | Commands::InternalDaemonServe)
+    ) || (parsed.command.is_none() && !bare_interactive_invocation);
     let default_level = if is_foreground_server { "info" } else { "warn" };
     let filter =
         EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(default_level));
@@ -117,6 +118,10 @@ async fn dispatch(
         }
         Some(Commands::Top(args)) => {
             tui::run_top(&state_paths, args).await?;
+            Ok(0)
+        }
+        Some(Commands::InternalDaemonServe) => {
+            serve::run_managed_serve(&state_paths).await?;
             Ok(0)
         }
         Some(Commands::Serve(args)) => {
@@ -211,10 +216,18 @@ async fn dispatch(
             Ok(0)
         }
         Some(Commands::Completions(args)) => {
-            let target_bin = args.bin.unwrap_or_else(|| bin_name.to_owned());
-            let mut cmd = Cli::command();
-            clap_complete::generate(args.shell, &mut cmd, target_bin, &mut stdout());
-            Ok(0)
+            let mut output = stdout().lock();
+            match write_completions(
+                args.shell,
+                args.bin.as_deref().unwrap_or(bin_name),
+                &mut output,
+            )
+            .and_then(|()| output.flush())
+            {
+                Ok(()) => Ok(0),
+                Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => Ok(0),
+                Err(err) => Err(CliError::CompletionOutput(err)),
+            }
         }
     }
 }

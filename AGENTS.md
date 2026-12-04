@@ -18,12 +18,13 @@ Read [`docs/2026-11-09-RUST.md`](docs/2026-11-09-RUST.md) before touching any Ru
 
 ## Architecture
 
-Workspace settings: `resolver = "3"`, `edition = "2024"`, `rust-version = "1.100.0"`. Dependencies point one way, from the top of this list to the bottom:
+Workspace settings: `resolver = "3"`, `edition = "2024"`, `rust-version = "1.100.0"`. Dependencies point one way, from consumers to their dependencies:
 
 - `liftgate` → `liftgate-tui`: the thin `[[bin]]` entrypoints `liftgate` and `lg`.
 - `liftgate-tui` → `liftgate-core`, `liftgate-auto-update-tui`: the shared CLI command dispatcher, interactive Ratatui cockpit, and live `lg top` view (compiled once as an `rlib` instead of duplicated across both binaries).
 - `liftgate-auto-update-tui` → `liftgate-auto-update`: the standalone Ratatui Auto-Update Manager UI.
-- `liftgate-core` → `liftgate-server`, `liftgate-harness`, `liftgate-auto-update`: the shared control plane (daemon lifecycle, embedded UI, `lg provider` engine, config sync, terminal/desktop harness launchers, `agy`/proxy management, doctor, self-upgrade).
+- `liftgate-core` → `liftgate-cli-args`, `liftgate-server`, `liftgate-harness`, `liftgate-auto-update`: the shared control plane (daemon lifecycle, embedded UI, `lg provider` engine, config sync, terminal/desktop harness launchers, `agy`/proxy management, doctor, self-upgrade).
+- `liftgate-cli-args` → `liftgate-session-aliases`, `liftgate-config-defaults` for the shared CLI grammar, native harness argument forwarding, help and shell completions.
 - `liftgate-auto-update` → `liftgate-harness`: the zero-session-gated idle fleet scheduler, the `auto-update-state.json` ledger and supervised harness updaters. No HTTP, server or TUI dependencies.
 - `liftgate-harness`: synchronous per-harness adapters (`claude/`, `codex/`, `opencode/`, `omp/`, `pi/`, `dsh/`), structure-preserving YAML/TOML/JSON editors, displaced-config ledgers and executable/shim discovery. No async runtime, HTTP or server dependencies.
 - `liftgate-server` → the provider, catalog and telemetry crates below: HTTP/SSE ingress, provider-aware turn runners (`provider_runtime.rs`: stateless HTTP 0-RTT loop and stateful dialect dispatch), ACP transport, the session pool, provider-hosted web activity (no local URL fetch/search) and telemetry.
@@ -41,7 +42,13 @@ Workspace settings: `resolver = "3"`, `edition = "2024"`, `rust-version = "1.100
   - `liftgate-usage-ledger`: per-model quarter-hour token usage ledger (`usage-ledger.json`) and historical USD price book (`model-pricing.json`). No async runtime or HTTP.
   - `liftgate-context-capture`: bounded full-context and failed-turn payload store (`context-captures/`). No async runtime or HTTP.
   - `liftgate-media-retention`: the outbound multimodal retention pass (`OptimizationPolicy::media_retention`, default on). Only the 10 most recent media parts are forwarded; older ones become a text note on the outbound copy only, never on hashed or stored history. No async runtime, HTTP or I/O.
-- `liftgate-types` (used by everything above) → `liftgate-tool-parser`, `liftgate-prompt-compact`, `liftgate-codemode-js`: pure protocol, wire, `ProviderCapabilities`, `OptimizationPolicy`, route spec and config types. No async runtime, HTTP or I/O.
+- `liftgate-config-defaults` shares the default settings and limit bounds between the CLI and gateway configuration validation.
+- `liftgate-session-aliases` translates session shortcuts into native harness arguments for both the CLI parser and harness adapters.
+- `liftgate-executable-path` provides executable checks, PATH discovery and Antigravity binary lookup to core, server and harness adapters.
+- `liftgate-proxy-env` owns outbound proxy variable names and NO_PROXY merging for the server, launchers and HTTP transport.
+- `liftgate-display-format` formats metrics and timestamps for both terminal interfaces.
+- `liftgate-transfer-progress` owns the progress snapshots, transfer rate and ETA used by the installers and TUI. It has no async runtime or I/O.
+- `liftgate-types` → `liftgate-tool-parser`, `liftgate-prompt-compact`, `liftgate-codemode-js`: pure protocol, wire, `ProviderCapabilities`, `OptimizationPolicy`, route spec and config types. No async runtime, HTTP or I/O.
 - `liftgate-tool-parser` → `liftgate-codemode-js`, `liftgate-v4a`: streaming `<agy_tool_call>` parser. Native tools and streamed calls share V4A validation, conversion and repair. No async runtime, HTTP or I/O.
 - `liftgate-prompt-compact` → `liftgate-ts-sdk-compact`: structural prompt and XML catalog compaction, with a standalone TypeScript SDK compactor.
 - `liftgate-codemode-js`: the zero-dependency Code Mode JS template-literal healer and bare-V8 `btoa`/`atob` polyfill injector.

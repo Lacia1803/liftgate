@@ -91,6 +91,7 @@ const zh = {
   saved: (id: string) => `已保存 ${id}。`,
   usageLine: (calls: string, cost: string) => `${calls} 次调用 · ${cost}`,
   routes: {
+    manage: "管理 Provider",
     title: "路由",
     sub: "新会话在开始时选定 Provider，之后不再迁移。",
     order: "选择顺序",
@@ -282,6 +283,7 @@ const en: ProvidersMessages = {
   saved: (id) => `Saved ${id}.`,
   usageLine: (calls, cost) => `${calls} calls · ${cost}`,
   routes: {
+    manage: "Manage providers",
     title: "Routes",
     sub: "A new session picks its provider when it starts and never moves.",
     order: "Selection order",

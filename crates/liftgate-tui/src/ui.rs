@@ -19,11 +19,11 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 use liftgate_core::error::{CliError, recovery_hint_for_error};
-pub use liftgate_core::format::{
+pub use liftgate_display_format::{
     format_bytes, format_duration_secs, format_eta, format_latency_ms, format_relative_ms,
     format_tokens, format_transfer_rate, format_utc_hms, progress_bar,
 };
-use liftgate_core::upgrade::{TransferProgress, TransferStage};
+use liftgate_transfer_progress::{TransferProgress, TransferStage};
 
 const FALLBACK_TABLE_WIDTH: u16 = 120;
 const SPINNER_FRAMES: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];

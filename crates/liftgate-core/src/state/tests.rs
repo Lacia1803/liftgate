@@ -28,6 +28,7 @@ fn atomic_daemon_state_roundtrip() {
     let paths = StatePaths::resolve(Some(temp_root.clone())).unwrap();
 
     let sample = DaemonState {
+        phase: Default::default(),
         pid: 4242,
         listen: "127.0.0.1:8787".parse().unwrap(),
         ui_listen: Some("127.0.0.1:5173".parse().unwrap()),

@@ -8,7 +8,7 @@ use liftgate_harness::claude::{
     ClaudeInvocationKind, build_claude_gateway_env_pairs, classify_claude_invocation,
     default_claude_effort_level,
 };
-use liftgate_harness::merge_endpoint_no_proxy;
+use liftgate_proxy_env::merge_endpoint_no_proxy;
 use serde_json::Value;
 
 use crate::cli::{ClaudeArgs, ClaudeDesktopArgs, PLACEHOLDER_API_KEY, normalize_optional_api_key};

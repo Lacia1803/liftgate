@@ -546,17 +546,11 @@ pub async fn execute_upgrade_with_progress(
     let install_targets = plan_install_targets(current_exe, &staged, &plan.target_triple);
     verify_install_targets_writable(&install_targets)?;
 
-    let active_daemon_before = state_paths
-        .read_daemon()?
-        .filter(|d| daemon::is_pid_alive(d.pid));
-    let saved_daemon_serve = active_daemon_before
-        .as_ref()
-        .filter(|_| !args.no_restart)
-        .map(daemon::serve_args_from_daemon_state);
-
-    if saved_daemon_serve.is_some() {
-        let _ = daemon::stop_daemon(state_paths).await?;
-    }
+    let previous = if args.no_restart {
+        None
+    } else {
+        daemon::stop_registered_daemon(state_paths).await?
+    };
 
     let mut installed_paths = Vec::with_capacity(install_targets.len());
     let mut install_err: Option<CliError> = None;
@@ -570,7 +564,8 @@ pub async fn execute_upgrade_with_progress(
         }
     }
     if let Some(err) = install_err {
-        if let Some(serve_cfg) = saved_daemon_serve {
+        if let Some(previous) = previous {
+            let serve_cfg = daemon::serve_args_from_daemon_state(&previous);
             let _ = daemon::start_daemon_with_exe(state_paths, Some(current_exe), serve_cfg, false)
                 .await;
         }
@@ -578,7 +573,7 @@ pub async fn execute_upgrade_with_progress(
     }
 
     let mut daemon_restarted = false;
-    if let Some(serve_cfg) = saved_daemon_serve {
+    if let Some(previous) = previous {
         let new_daemon_exe = install_targets
             .iter()
             .find(|(_, dest)| {
@@ -587,13 +582,22 @@ pub async fn execute_upgrade_with_progress(
                     .is_some_and(|s| s.eq_ignore_ascii_case("liftgate"))
             })
             .or_else(|| install_targets.first())
-            .map(|(_, dest)| dest.as_path());
-        if daemon::start_daemon_with_exe(state_paths, new_daemon_exe, serve_cfg, false)
-            .await
-            .is_ok()
-        {
-            daemon_restarted = true;
-        }
+            .map_or(current_exe, |(_, dest)| dest.as_path());
+        let legacy_target = target_sem
+            .as_ref()
+            .is_some_and(|v| (v.major, v.minor, v.patch) < (0, 3, 17));
+        let restart = if legacy_target {
+            restart_legacy_binary(state_paths, new_daemon_exe, previous).await
+        } else {
+            let serve_cfg = daemon::serve_args_from_daemon_state(&previous);
+            daemon::start_daemon_with_exe(state_paths, Some(new_daemon_exe), serve_cfg, false)
+                .await
+                .map(|_| true)
+        };
+        daemon_restarted = restart.unwrap_or_else(|err| {
+            tracing::warn!(error = %err, "installed release but could not restart gateway");
+            false
+        });
     }
 
     Ok(UpgradeOutcome {
@@ -617,4 +621,31 @@ pub async fn execute_upgrade_with_progress(
         prerelease: plan.prerelease,
         notes_excerpt: plan.notes_excerpt,
     })
+}
+
+/// Releases before 0.3.17 launch their own daemon via the public restart command.
+/// Restore only its configuration. A concurrent replacement keeps its state and PID.
+async fn restart_legacy_binary(
+    paths: &StatePaths,
+    exe: &Path,
+    mut previous: crate::state::DaemonState,
+) -> Result<bool, CliError> {
+    let _control = daemon::registration::control_lock(paths).await?;
+    if paths.read_daemon()?.is_some() {
+        return Ok(false);
+    }
+    previous.pid = 0;
+    previous.shutdown_token.clear();
+    paths.write_daemon(&previous)?;
+    let status = Command::new(exe)
+        .arg("--state-dir")
+        .arg(paths.root())
+        .arg("restart")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .await
+        .map_err(|source| CliError::DaemonSpawn { source })?;
+    Ok(status.success())
 }

@@ -212,3 +212,45 @@ async fn codex_responses_repairs_malformed_tool_escapes_raw_newlines_and_backtic
             .contains(r"'^# AGENTS\.md'")
     );
 }
+
+#[tokio::test]
+async fn launcher_inventory_requires_dashboard_origin_and_gateway_auth() {
+    let state = test_state(
+        Arc::new(MockAcpBackend::new(Vec::new())),
+        30,
+        Some("dashboard-key"),
+    );
+    let app = liftgate_server::routes::build_router_with_launchers(state, |local_titles| {
+        assert!(!local_titles);
+        Some(liftgate_launcher_history::LauncherInventory {
+            command_prefix: "lg".into(),
+            directories: vec![],
+            more_profiles: false,
+        })
+    });
+    for (origin, token, expected) in [
+        ("http://127.0.0.1:8787", "wrong", StatusCode::UNAUTHORIZED),
+        (
+            "https://example.org",
+            "dashboard-key",
+            StatusCode::FORBIDDEN,
+        ),
+        ("http://127.0.0.1:8787", "dashboard-key", StatusCode::OK),
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/telemetry/launchers")
+                    .header("host", "127.0.0.1:8787")
+                    .header("origin", origin)
+                    .header("authorization", format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), expected);
+        assert_eq!(resp.headers()["cache-control"], "no-store");
+    }
+}

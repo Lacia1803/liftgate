@@ -7,7 +7,7 @@ use liftgate_harness::dsh::{
     DSH_EPHEMERAL_API_KEY_ENV, DshInvocationKind, build_dsh_boot_argv,
     build_dsh_ephemeral_overlay_yaml, classify_dsh_invocation,
 };
-use liftgate_harness::merge_endpoint_no_proxy;
+use liftgate_proxy_env::merge_endpoint_no_proxy;
 
 use crate::cli::{DshArgs, PLACEHOLDER_API_KEY, normalize_optional_api_key};
 use crate::config_sync::{HarnessSyncParams, resolve_fast_model, strip_agy_provider_prefix};

@@ -15,10 +15,10 @@ use liftgate_auto_update::{
     TargetSelectionError, build_target_telemetry_rows, persist_target_result_file,
     probe_all_targets_concurrently, run_harness_target_pass, run_idle_fleet_scheduler,
 };
+use liftgate_executable_path::canonicalize_clean;
 use liftgate_server::{
     acp_client::LiveAcpClient,
     job::{ProcessGroupGuard, configure_command_group},
-    platform::canonicalize_clean,
     session_pool::SessionPool,
     telemetry::TelemetryHub,
 };
@@ -127,7 +127,9 @@ pub fn evaluate_local_client_idle(state_paths: &StatePaths) -> IdleGateEvaluatio
 /// Syncs `daemon.json`'s cached `lg_auto_update` and `agy_auto_update` fields whenever
 /// `settings.json` is mutated so `lg status` and `start_daemon` stay consistent without a restart.
 pub fn sync_daemon_state_toggles(state_paths: &StatePaths, settings: &LiftgateSettings) {
-    if let Ok(Some(mut d)) = state_paths.read_daemon()
+    if let Ok(Some(_control)) = daemon::registration::try_control_lock(state_paths)
+        && let Ok(Some(mut d)) = state_paths.read_daemon()
+        && !d.phase.is_starting()
         && daemon::is_pid_alive(d.pid)
         && (d.lg_auto_update != settings.lg_auto_update
             || d.agy_auto_update != settings.agy_auto_update)
@@ -377,16 +379,24 @@ pub async fn execute_daemon_respawn(
     }
     upgrade::sweep_stale_backups();
 
+    let control = daemon::registration::control_lock(state_paths).await?;
     let Some(prev) = state_paths.read_daemon()? else {
         return Ok(());
     };
-    if prev.pid != args.old_pid && daemon::is_pid_alive(prev.pid) {
+    if prev.pid != args.old_pid {
         return Ok(());
     }
     let serve_cfg = daemon::serve_args_from_daemon_state(&prev);
     let current_exe = std::env::current_exe().ok();
-    let _ =
-        daemon::start_daemon_with_exe(state_paths, current_exe.as_deref(), serve_cfg, true).await?;
+    let _ = daemon::start_locked(
+        state_paths,
+        current_exe.as_deref(),
+        serve_cfg,
+        true,
+        false,
+        control,
+    )
+    .await?;
     Ok(())
 }
 

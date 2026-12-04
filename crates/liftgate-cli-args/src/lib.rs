@@ -1,3 +1,5 @@
+//! Command-line parsing, native harness argument forwarding, and shell completions for `lg` and `liftgate`.
+
 use std::ffi::OsString;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -5,7 +7,7 @@ use std::path::{Path, PathBuf};
 use clap::builder::{Styles, styling};
 use clap::{Args, CommandFactory as _, Parser, Subcommand, ValueEnum};
 use clap_complete::Shell;
-use liftgate_types::config::{
+use liftgate_config_defaults::{
     DEFAULT_CHANNEL_CAPACITY, DEFAULT_MAX_BODY_BYTES, DEFAULT_MAX_IDLE_SESSIONS,
     DEFAULT_MAX_LINE_BYTES, DEFAULT_MAX_STORED_RESPONSES, DEFAULT_TURN_TIMEOUT_SECS,
 };
@@ -27,13 +29,27 @@ pub fn clap_styles() -> Styles {
         .invalid(styling::AnsiColor::Yellow.on_default().bold())
 }
 
+fn completion_script(shell: Shell, bin_name: &str) -> Vec<u8> {
+    // Some clap_complete generators panic on a failed write, even via try_generate.
+    // Generate into memory, then expose only the caller's fallible write.
+    let mut buf = Vec::new();
+    clap_complete::generate(shell, &mut Cli::command(), bin_name, &mut buf);
+    buf
+}
+
+/// Writes a completion script for the executable name the caller invoked.
+pub fn write_completions(
+    shell: Shell,
+    bin_name: &str,
+    output: &mut dyn std::io::Write,
+) -> std::io::Result<()> {
+    output.write_all(&completion_script(shell, bin_name))
+}
+
 /// Generates shell completion script text for `shell` and executable `bin_name`.
 #[must_use]
 pub fn render_completions(shell: Shell, bin_name: &str) -> String {
-    let mut cmd = Cli::command();
-    let mut buf = Vec::with_capacity(4096);
-    clap_complete::generate(shell, &mut cmd, bin_name, &mut buf);
-    String::from_utf8_lossy(&buf).into_owned()
+    String::from_utf8_lossy(&completion_script(shell, bin_name)).into_owned()
 }
 
 mod harness_args;
@@ -129,14 +145,14 @@ pub enum Commands {
     Claude(ClaudeArgs),
 
     /// Launch Claude Desktop GUI routed through Liftgate with crash-safe auto-restoring 3P session config.
-    #[command(visible_aliases = ["cd", "claude-app"])]
+    #[command(visible_aliases = ["cd", "ccd", "claude-app"])]
     ClaudeDesktop(ClaudeDesktopArgs),
 
     /// Launch Codex CLI in the current directory via Liftgate with zero project/global file side effects.
     #[command(visible_alias = "cx", alias = "x", after_help = CODEX_AFTER_HELP)]
     Codex(CodexArgs),
 
-    /// Launch Codex App GUI routed through Liftgate with an isolated ephemeral `CODEX_HOME` (zero pollution).
+    /// Launch Codex App GUI routed through Liftgate with a persistent, isolated `CODEX_HOME`.
     #[command(visible_aliases = ["cxa", "codex-desktop"])]
     CodexApp(CodexAppArgs),
 
@@ -200,6 +216,10 @@ pub enum Commands {
     /// Run the HTTP gateway and Web UI in the foreground.
     Serve(ServeArgs),
 
+    /// Serve the launch reserved by the local daemon controller.
+    #[command(name = "__daemon-serve", hide = true)]
+    InternalDaemonServe,
+
     /// Internal detached reaper that cleans up or restores desktop session state once the GUI app exits.
     #[command(name = "__desktop-watch", hide = true)]
     InternalDesktopWatch(DesktopWatchArgs),
@@ -227,6 +247,10 @@ pub struct DesktopWatchArgs {
     /// Path to the desktop session journal file.
     #[arg(long)]
     pub journal: PathBuf,
+
+    /// Launch that owns this journal. Omitted by older launchers.
+    #[arg(long)]
+    pub session_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Args)]

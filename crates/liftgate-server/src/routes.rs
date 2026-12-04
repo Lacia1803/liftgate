@@ -155,6 +155,24 @@ impl<B: AcpBackend> Clone for AppState<B> {
     }
 }
 
+type InspectLaunchers =
+    Arc<dyn Fn(bool) -> Option<liftgate_launcher_history::LauncherInventory> + Send + Sync>;
+
+/// Only a loopback-bound listener serves local Codex conversation titles.
+#[derive(Clone, Copy)]
+struct LocalDashboard(bool);
+
+/// Adds the control plane's local launcher inspection to the web dashboard.
+pub fn build_router_with_launchers<B: AcpBackend>(
+    state: AppState<B>,
+    inventory: impl Fn(bool) -> Option<liftgate_launcher_history::LauncherInventory>
+    + Send
+    + Sync
+    + 'static,
+) -> Router {
+    build_router(state).layer(axum::Extension(Arc::new(inventory) as InspectLaunchers))
+}
+
 /// Builds the complete HTTP gateway `Router` exposing OpenAI `/v1/responses`,
 /// Anthropic `/v1/messages`, `/v1/models`, `/healthz`, real-time `/api/telemetry/*`,
 /// and optional companion web UI static hosting.
@@ -311,6 +329,7 @@ pub fn build_router<B: AcpBackend>(state: AppState<B>) -> Router {
             post(handle_set_context_capture::<B>),
         )
         .route("/api/telemetry/usage", get(handle_get_usage::<B>))
+        .route(LAUNCHERS_PATH, get(handle_get_launchers::<B>))
         .route(QUOTA_PATH, get(handle_get_quota::<B>))
         .route(
             "/api/telemetry/usage/series",
@@ -425,7 +444,7 @@ pub fn build_router<B: AcpBackend>(state: AppState<B>) -> Router {
     control_routes
         .merge(turn_routes)
         .layer(middleware::from_fn(cors_middleware))
-        .layer(middleware::from_fn(no_store_for_quota))
+        .layer(middleware::from_fn(no_store_for_private_dashboard_reads))
         .with_state(state)
 }
 
@@ -438,6 +457,9 @@ pub async fn serve_router(
 ) -> std::io::Result<()> {
     use axum::serve::ListenerExt;
 
+    let router = router.layer(axum::Extension(LocalDashboard(
+        listener.local_addr()?.ip().is_loopback(),
+    )));
     let listener = listener.tap_io(|tcp_stream| {
         let _ = tcp_stream.set_nodelay(true);
     });

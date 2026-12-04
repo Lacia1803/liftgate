@@ -360,7 +360,7 @@ pub(super) async fn login_provider(
             cmd.env("CODEX_HOME", dir);
         }
         let proxy = reg.effective_proxy_for(&profile);
-        for &key in liftgate_server::platform::OUTBOUND_PROXY_ENV_KEYS {
+        for &key in liftgate_proxy_env::OUTBOUND_PROXY_ENV_KEYS {
             if let Some(px) = &proxy {
                 cmd.env(key, px.as_str());
             } else if profile.force_direct_proxy {
@@ -588,10 +588,10 @@ pub(super) async fn remove_provider(
             ));
         } else if args.purge {
             // A second profile may explicitly point into this managed directory, including via a symlink.
-            let managed = liftgate_server::platform::canonicalize_clean(&dir);
+            let managed = liftgate_executable_path::canonicalize_clean(&dir);
             let shared_by = reg.config_snapshot().providers.into_iter().find(|p| {
                 reg.resolved_data_dir(p).is_some_and(|other| {
-                    let other = liftgate_server::platform::canonicalize_clean(&other);
+                    let other = liftgate_executable_path::canonicalize_clean(&other);
                     other.starts_with(&managed) || managed.starts_with(&other)
                 })
             });

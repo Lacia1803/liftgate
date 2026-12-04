@@ -1,0 +1,8 @@
+[package]
+name = "liftgate-config-defaults"
+description = "Shared gateway defaults and limit bounds used by configuration validation and the CLI"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true

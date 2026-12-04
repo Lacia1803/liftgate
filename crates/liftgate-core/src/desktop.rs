@@ -3,7 +3,7 @@
 //! # Architecture
 //!
 //! - **Codex App** (`Codex.app` / `OpenAI.Codex` MSIX / `codex-desktop`):
-//!   - Synthesizes an isolated physical `CODEX_HOME` under `~/.liftgate/desktop/sessions/`
+//!   - Reuses an isolated physical `CODEX_HOME` under `~/.liftgate/desktop/sessions/`
 //!     containing `config.toml` (merged read-only from `~/.codex/config.toml` with
 //!     `cli_auth_credentials_store = "file"`, `forced_login_method = "api"`, and inline
 //!     `[model_providers.agy]` bearer routing), `agy-models.json`, and a dedicated API-key
@@ -35,8 +35,8 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
-use liftgate_harness::merge_endpoint_no_proxy;
-use liftgate_server::platform::{canonicalize_clean, is_executable_file, split_expanded_path_var};
+use liftgate_executable_path::{canonicalize_clean, is_executable_file, split_expanded_path_var};
+use liftgate_proxy_env::merge_endpoint_no_proxy;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
@@ -116,6 +116,7 @@ pub const LIFTGATE_CLAUDE_3P_PROFILE_ID: &str = "00000000-0000-4000-8000-0000008
 /// Human-readable profile name shown in Claude Desktop while the Liftgate session is active.
 pub const LIFTGATE_CLAUDE_3P_PROFILE_NAME: &str = "Liftgate (Antigravity ACP)";
 
+use liftgate_launcher_history::DEFAULT_CODEX_PROFILE;
 const CODEX_APP_ISOLATED_PROFILE_DIR: &str = "codex-app-isolated";
 const LEGACY_V1_CODEX_APP_PROFILE_DIR: &str = "codex-app";
 const CLAUDE_DESKTOP_CONFIG_FILENAME: &str = "claude_desktop_config.json";
@@ -223,6 +224,14 @@ enum DesktopSessionPayload {
         session_dir: PathBuf,
         user_data_dir: PathBuf,
         ephemeral_user_data: bool,
+        #[serde(default)]
+        disposable: bool,
+    },
+    // A distinct tag prevents older watchers from treating a persistent home as disposable.
+    CodexProfile {
+        session_dir: PathBuf,
+        #[serde(default)]
+        user_data_dir: Option<PathBuf>,
     },
     ClaudeDesktop {
         backups: Vec<ClaudePathSetBackup>,
@@ -246,39 +255,49 @@ struct DesktopSessionJournal {
 
 struct ForegroundJournalGuard {
     journal_path: PathBuf,
-    journal: Option<DesktopSessionJournal>,
+    journal: DesktopSessionJournal,
     armed: bool,
+    reservation: Option<File>,
 }
 
 impl ForegroundJournalGuard {
-    fn new(journal_path: PathBuf, journal: DesktopSessionJournal) -> Self {
-        Self {
+    fn create(
+        journal_path: PathBuf,
+        journal: DesktopSessionJournal,
+        reservation: Option<File>,
+    ) -> Result<Self, CliError> {
+        write_journal_file(&journal_path, &journal)?;
+        Ok(Self {
             journal_path,
-            journal: Some(journal),
+            journal,
             armed: true,
-        }
+            reservation,
+        })
+    }
+
+    fn record_processes(&mut self, pids: Vec<u32>) -> Result<(), CliError> {
+        self.journal.tracked_pids = pids;
+        write_journal_file(&self.journal_path, &self.journal)?;
+        self.reservation.take();
+        Ok(())
     }
 
     fn disarm(&mut self) {
         self.armed = false;
     }
 
-    fn finish(&mut self) {
-        if self.armed {
-            self.armed = false;
-            if let Some(journal) = self.journal.take() {
-                cleanup_session_journal(&self.journal_path, &journal);
-            }
-        }
+    async fn finish(&mut self) -> Result<(), CliError> {
+        finish_session_journal(&self.journal_path, &self.journal).await?;
+        self.disarm();
+        Ok(())
     }
 }
 
 impl Drop for ForegroundJournalGuard {
     fn drop(&mut self) {
-        if self.armed
-            && let Some(journal) = self.journal.take()
-        {
-            cleanup_session_journal(&self.journal_path, &journal);
+        if self.armed {
+            self.reservation.take();
+            let _ = cleanup_session_journal(&self.journal_path, &self.journal);
         }
     }
 }
@@ -328,7 +347,7 @@ pub fn sweep_stale_desktop_sessions(state_paths: &StatePaths) {
             if is_journal_session_still_running(&journal) {
                 continue;
             }
-            cleanup_session_journal(&path, &journal);
+            let _ = cleanup_session_journal(&path, &journal);
         }
     }
 
@@ -370,7 +389,7 @@ async fn retire_legacy_v1_codex_app_sessions(state_paths: &StatePaths) {
                 pids_to_stop.push(watcher);
             }
             terminate_specific_pids(&pids_to_stop).await;
-            cleanup_session_journal(&path, &journal);
+            let _ = cleanup_session_journal(&path, &journal);
         }
     }
 
@@ -405,3 +424,6 @@ use platform_launch::*;
 
 mod processes;
 pub use processes::*;
+
+mod storage;
+pub(crate) use storage::launcher_storage;

@@ -1,0 +1,8 @@
+[package]
+name = "liftgate-proxy-env"
+description = "Shared outbound proxy variable names and NO_PROXY rules for Liftgate launchers and transports"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true

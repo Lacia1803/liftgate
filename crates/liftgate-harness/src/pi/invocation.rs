@@ -1,7 +1,5 @@
 //! Pi (`pi`) CLI invocation classification and flag conflict detection.
 
-use std::ffi::OsString;
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PiInvocationKind {
     /// Non-session CLI subcommands (`auth`, `install`, `remove`, `uninstall`, `update`, `list`,
@@ -145,54 +143,4 @@ pub fn pi_args_specify_tools_or_disable_extensions(passthrough_args: &[String]) 
     false
 }
 
-/// Rewrites `lg pi continue` / `lg pi resume [id|--last]` into Pi's native `--continue`,
-/// `--resume` (interactive picker), and `--session <id|path>` flags.
-pub fn rewrite_pi_session_aliases(child_args: &mut Vec<OsString>) {
-    let is_alias = matches!(
-        child_args.first().and_then(|s| s.to_str()),
-        Some("resume" | "continue")
-    );
-    if !is_alias {
-        return;
-    }
-    let tail = child_args.split_off(1);
-    let first_owned = child_args.pop().unwrap_or_default();
-    let Some(first) = first_owned.to_str() else {
-        return;
-    };
-    let second = tail.first().and_then(|s| s.to_str());
-    match first {
-        "continue" => {
-            if !matches!(second, Some("-h" | "--help")) {
-                child_args.push(OsString::from("--continue"));
-            }
-            child_args.extend(tail);
-        }
-        "resume" => match second {
-            Some("-h" | "--help") => {
-                child_args.extend(tail);
-            }
-            None => {
-                child_args.push(OsString::from("--resume"));
-            }
-            Some("--last") => {
-                child_args.push(OsString::from("--continue"));
-                if let Some(after_last) = tail.get(1..) {
-                    child_args.extend_from_slice(after_last);
-                }
-            }
-            Some(target) if !target.starts_with('-') => {
-                child_args.push(OsString::from("--session"));
-                child_args.push(OsString::from(target));
-                if let Some(after_target) = tail.get(1..) {
-                    child_args.extend_from_slice(after_target);
-                }
-            }
-            _ => {
-                child_args.push(OsString::from("--resume"));
-                child_args.extend(tail);
-            }
-        },
-        _ => {}
-    }
-}
+pub use liftgate_session_aliases::rewrite_pi_session_aliases;

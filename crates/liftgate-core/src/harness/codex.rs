@@ -9,9 +9,9 @@ use liftgate_harness::codex::{
     classify_codex_invocation, has_explicit_codex_config_key,
     has_explicit_codex_update_plan_config, toml_inline_string,
 };
-use liftgate_harness::merge_endpoint_no_proxy;
+use liftgate_proxy_env::merge_endpoint_no_proxy;
 
-use crate::cli::{CodexAppArgs, CodexArgs, PLACEHOLDER_API_KEY, normalize_optional_api_key};
+use crate::cli::{CodexArgs, PLACEHOLDER_API_KEY, normalize_optional_api_key};
 use crate::config_sync::build_offline_codex_catalog_bytes_with_mode;
 use crate::daemon::ensure_gateway_ready_for_provider_target;
 use crate::error::CliError;
@@ -25,28 +25,7 @@ use super::{
 
 pub async fn run_codex(state_paths: &StatePaths, args: CodexArgs) -> Result<i32, CliError> {
     if args.app {
-        let _ = crate::desktop::launch_codex_app(
-            state_paths,
-            CodexAppArgs {
-                listen: args.listen,
-                remote: args.remote,
-                api_key: args.api_key,
-                provider: args.provider,
-                opt: args.opt,
-                model: args.model,
-                no_bypass: args.no_bypass,
-                code_mode: args.code_mode,
-                code_mode_only: args.code_mode_only,
-                no_code_mode: args.no_code_mode,
-                restart_app: args.restart_app,
-                ephemeral: args.ephemeral,
-                wait: args.wait,
-                codex_app_bin: args.codex_app_bin,
-                codex_bin: None,
-                passthrough_args: args.passthrough_args,
-            },
-        )
-        .await?;
+        let _ = crate::desktop::launch_codex_app(state_paths, args.into()).await?;
         return Ok(0);
     }
     let (spec, ephemeral_guard) = build_codex_invocation(state_paths, &args, None, false).await?;

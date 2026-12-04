@@ -276,28 +276,7 @@ pub async fn run_claude_cli(state_paths: &StatePaths, args: ClaudeArgs) -> Resul
 
 pub async fn run_codex_cli(state_paths: &StatePaths, args: CodexArgs) -> Result<i32, CliError> {
     if args.app {
-        return run_codex_app_cli(
-            state_paths,
-            CodexAppArgs {
-                listen: args.listen,
-                remote: args.remote,
-                api_key: args.api_key,
-                provider: args.provider,
-                opt: args.opt,
-                model: args.model,
-                no_bypass: args.no_bypass,
-                code_mode: args.code_mode,
-                code_mode_only: args.code_mode_only,
-                no_code_mode: args.no_code_mode,
-                restart_app: args.restart_app,
-                ephemeral: args.ephemeral,
-                wait: args.wait,
-                codex_app_bin: args.codex_app_bin,
-                codex_bin: None,
-                passthrough_args: args.passthrough_args,
-            },
-        )
-        .await;
+        return run_codex_app_cli(state_paths, args.into()).await;
     }
     harness::run_codex(state_paths, args).await
 }

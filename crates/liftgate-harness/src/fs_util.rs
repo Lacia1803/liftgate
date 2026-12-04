@@ -9,28 +9,9 @@ use uuid::Uuid;
 
 use crate::error::HarnessError;
 
-/// Canonicalizes `path` while avoiding Windows `\\?\` verbatim prefixes.
-#[must_use]
-pub fn canonicalize_clean(path: &Path) -> PathBuf {
-    dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
-}
-
-/// Checks whether `path` is a regular file with executable permissions (on Unix).
-#[must_use]
-pub fn is_executable_file(path: &Path) -> bool {
-    let Ok(meta) = fs::metadata(path) else {
-        return false;
-    };
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        meta.is_file() && (meta.permissions().mode() & 0o111 != 0)
-    }
-    #[cfg(not(unix))]
-    {
-        meta.is_file()
-    }
-}
+pub use liftgate_executable_path::{
+    canonicalize_clean, expand_percent_env_vars, is_executable_file, split_expanded_path_var,
+};
 
 /// Returns the current user's home directory across Windows, macOS, and Linux.
 pub fn user_home_dir() -> Result<PathBuf, HarnessError> {
@@ -61,141 +42,7 @@ pub fn resolve_base_dir(explicit: Option<&Path>) -> Result<PathBuf, HarnessError
     Ok(canonicalize_clean(&raw))
 }
 
-/// Splits `PATH` into directories, expanding `%VAR%` placeholders on Windows.
-#[must_use]
-pub fn split_expanded_path_var() -> Vec<PathBuf> {
-    let Some(path_var) = std::env::var_os("PATH") else {
-        return Vec::new();
-    };
-    #[cfg(windows)]
-    {
-        std::env::split_paths(&path_var)
-            .map(|entry| {
-                if let Some(raw) = entry.to_str()
-                    && raw.contains('%')
-                {
-                    return PathBuf::from(expand_percent_env_vars(raw));
-                }
-                entry
-            })
-            .collect()
-    }
-    #[cfg(not(windows))]
-    {
-        std::env::split_paths(&path_var).collect()
-    }
-}
-
-/// Expands `%VAR%` tokens using process environment variables.
-#[must_use]
-pub fn expand_percent_env_vars(input: &str) -> String {
-    if !input.contains('%') {
-        return input.to_owned();
-    }
-    let mut out = String::with_capacity(input.len());
-    let mut rest = input;
-    while let Some((before, after_first)) = rest.split_once('%') {
-        out.push_str(before);
-        if let Some((var_name, after_second)) = after_first.split_once('%') {
-            if var_name.is_empty() {
-                out.push_str("%%");
-                rest = after_second;
-                continue;
-            }
-            if !var_name.contains([' ', '\t', '/', '\\'])
-                && let Ok(val) = std::env::var(var_name)
-            {
-                out.push_str(&val);
-                rest = after_second;
-                continue;
-            }
-            out.push('%');
-            rest = after_first;
-        } else {
-            out.push('%');
-            out.push_str(after_first);
-            rest = "";
-            break;
-        }
-    }
-    out.push_str(rest);
-    out
-}
-
-/// Ensures `127.0.0.1`, `localhost`, and `::1` are present in a comma-separated `NO_PROXY` value.
-#[must_use]
-pub fn merge_loopback_no_proxy(existing: Option<&str>) -> String {
-    let mut entries: Vec<String> = existing
-        .unwrap_or_default()
-        .split(',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .collect();
-    for required in ["127.0.0.1", "localhost", "::1"] {
-        if !entries.iter().any(|e| e.eq_ignore_ascii_case(required)) {
-            entries.push(required.to_owned());
-        }
-    }
-    entries.join(",")
-}
-
-/// Extracts the host component (unbracketed IPv4/hostname or IPv6 literal) from a URL or `host:port`.
-#[must_use]
-pub fn extract_url_host(url_or_host: &str) -> Option<&str> {
-    let trimmed = url_or_host.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let after_scheme = trimmed.split_once("://").map_or(trimmed, |(_, rest)| rest);
-    let authority = after_scheme.split('/').next().unwrap_or(after_scheme);
-    let host_port = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
-    if let Some(after_bracket) = host_port.strip_prefix('[') {
-        return after_bracket
-            .split_once(']')
-            .map(|(h, _)| h)
-            .filter(|h| !h.is_empty());
-    }
-    if let Some((h, _port)) = host_port.rsplit_once(':')
-        && !h.contains(':')
-    {
-        return (!h.is_empty()).then_some(h);
-    }
-    (!host_port.is_empty()).then_some(host_port)
-}
-
-/// Ensures `127.0.0.1`, `localhost`, `::1`, and an optional target gateway endpoint host
-/// bypass local `HTTP_PROXY` / `HTTPS_PROXY` interceptors via `NO_PROXY`.
-#[must_use]
-pub fn merge_endpoint_no_proxy(
-    existing: Option<&str>,
-    endpoint_url_or_host: Option<&str>,
-) -> String {
-    let mut merged = merge_loopback_no_proxy(existing);
-    let Some(raw) = endpoint_url_or_host else {
-        return merged;
-    };
-    let Some(host) = extract_url_host(raw) else {
-        return merged;
-    };
-    let mut entries: Vec<String> = merged
-        .split(',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .collect();
-    if !entries.iter().any(|e| e.eq_ignore_ascii_case(host)) {
-        entries.push(host.to_owned());
-    }
-    if host.contains(':') {
-        let bracketed = format!("[{host}]");
-        if !entries.iter().any(|e| e.eq_ignore_ascii_case(&bracketed)) {
-            entries.push(bracketed);
-        }
-    }
-    merged = entries.join(",");
-    merged
-}
+pub use liftgate_proxy_env::{extract_url_host, merge_endpoint_no_proxy, merge_loopback_no_proxy};
 
 struct UnlinkOnDrop<'a> {
     path: &'a Path,
@@ -449,37 +296,4 @@ pub fn strip_jsonc_to_json(input: &str) -> String {
         out.push(ch);
     }
     out
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn merges_endpoint_host_into_no_proxy_across_ipv4_ipv6_and_dns() {
-        assert_eq!(
-            extract_url_host("http://192.168.1.50:8787/v1"),
-            Some("192.168.1.50")
-        );
-        assert_eq!(extract_url_host("http://[fd00::1]:8787"), Some("fd00::1"));
-        assert_eq!(
-            extract_url_host("devbox.tailnet.ts.net:8787"),
-            Some("devbox.tailnet.ts.net")
-        );
-
-        let merged_v4 =
-            merge_endpoint_no_proxy(Some("corp.internal"), Some("http://192.168.1.50:8787"));
-        assert_eq!(
-            merged_v4,
-            "corp.internal,127.0.0.1,localhost,::1,192.168.1.50"
-        );
-
-        let merged_v6 = merge_endpoint_no_proxy(None, Some("http://[fd00::1]:8787"));
-        assert_eq!(merged_v6, "127.0.0.1,localhost,::1,fd00::1,[fd00::1]");
-
-        // Loopback deduplication
-        let merged_local =
-            merge_endpoint_no_proxy(Some("127.0.0.1,localhost"), Some("http://127.0.0.1:8787"));
-        assert_eq!(merged_local, "127.0.0.1,localhost,::1");
-    }
 }

@@ -37,7 +37,7 @@ use tokio::task::JoinSet;
 use crate::ui::{
     format_duration_secs, format_latency_ms, format_relative_ms, format_tokens, format_utc_hms,
 };
-use liftgate_core::cli::{RestartArgs, ServeArgs, TopArgs};
+use liftgate_cli_args::{RestartArgs, ServeArgs, TopArgs};
 use liftgate_core::client::{DiscoveredModel, GatewayClient};
 use liftgate_core::config_sync::resolve_fast_model;
 use liftgate_core::daemon::{
@@ -206,7 +206,7 @@ const COCKPIT_ITEMS: &[CockpitItem] = &[
     CockpitItem {
         hotkey: 'w',
         label: "Launch Codex App",
-        desc: "Open Codex desktop GUI with isolated ephemeral CODEX_HOME (0 pollution)",
+        desc: "Open Codex App with its saved Liftgate profile and conversations",
         action: CockpitAction::LaunchCodexApp,
     },
     CockpitItem {

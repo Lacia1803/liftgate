@@ -291,7 +291,12 @@ async fn ensure_gateway_base_target(
                 });
             }
 
-            if let Some(daemon) = daemon {
+            if let Some(mut daemon) = daemon {
+                if auto_start && daemon.phase.is_starting() && is_pid_alive(daemon.pid) {
+                    daemon = wait_for_daemon(state_paths, &daemon, None, true)
+                        .await?
+                        .daemon;
+                }
                 let key = resolve_client_api_key(
                     explicit_api_key.as_deref(),
                     Some(&daemon),

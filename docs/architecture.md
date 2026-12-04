@@ -188,10 +188,17 @@ working directory.
 | `crates/liftgate-provider-stateful` | cross-platform process-tree supervision (`job.rs`), `StdioRpcPeer`, the stateful session pool and the `codex app-server` / `grok` ACP dialects |
 | `crates/liftgate-provider-quota` | plan quota of stateful providers through their official CLIs (`agy -p /usage`, `codex app-server` `account/rateLimits/read`, `grok` `_x.ai/billing`): zero-sized `QuotaSource` drivers dispatched by a one-byte enum, bounded supervised probes, pure parsers and a single-flight TTL cache |
 | `crates/liftgate-provider-http` | dual-mode HTTP/SSE transport and streaming codecs for OpenAI Responses, Anthropic Messages and Gemini |
-| `crates/liftgate-harness` | synchronous per-harness client adapters (`claude`, `codex`, `opencode`, `omp`, `pi`, `dsh`), structure-preserving YAML/TOML/JSON editors, displaced-config ledger, CLI flag/session-alias normalizers, and executable & Windows shim discovery: no async runtime, HTTP or server dependencies |
+| `crates/liftgate-harness` | synchronous per-harness client adapters (`claude`, `codex`, `opencode`, `omp`, `pi`, `dsh`), structure-preserving YAML/TOML/JSON editors, displaced-config ledger, invocation classifiers, and executable & Windows shim discovery: no async runtime, HTTP or server dependencies |
 | `crates/liftgate-auto-update` | zero-session-gated idle update scheduler, `auto-update-state.json` ledger and supervised harness updaters |
 | `crates/liftgate-auto-update-tui` | the Ratatui Auto-Update Manager screen |
 | `crates/liftgate-server` | HTTP/SSE routes, provider-aware turn runners (`provider_runtime.rs`), ACP transport, `SessionPool`, `web_fetch`, telemetry (tool I/O ring buffer, session tool catalog, full-context capture, per-provider usage) |
+| `crates/liftgate-config-defaults` | gateway defaults and bounds shared by CLI flags and configuration validation |
+| `crates/liftgate-session-aliases` | native resume, continue and fork argument rewriting shared by the CLI parser and harness adapters |
+| `crates/liftgate-executable-path` | cross-platform executable detection, PATH expansion, canonicalization and Antigravity discovery |
+| `crates/liftgate-proxy-env` | outbound proxy variable names and NO_PROXY merging for loopback and gateway endpoints |
+| `crates/liftgate-display-format` | terminal formatting for sizes, durations, token counts, timestamps and progress bars |
+| `crates/liftgate-transfer-progress` | installation progress snapshots, sampled download rates and ETA |
+| `crates/liftgate-cli-args` | command-line grammar for `lg` and `liftgate`, harness argument forwarding, help and shell completions |
 | `crates/liftgate-core` | shared control plane: daemon lifecycle, embedded `web/dist`, gateway client, `lg provider`, `agy` & proxy manager, zero-side-effect CLI/GUI launchers, terminal spawner, non-destructive `config` sync, verified self-upgrade |
 | `crates/liftgate-tui` | shared CLI command dispatcher, interactive `ratatui` cockpit TUI, and live `lg top` view |
 | `crates/liftgate` | thin `[[bin]]` entrypoints `liftgate` and `lg` delegating to `liftgate-tui` |
@@ -203,7 +210,15 @@ Dependencies point one way:
 ```text
 liftgate                   -> liftgate-tui -> liftgate-core, liftgate-auto-update-tui
 liftgate-auto-update-tui   -> liftgate-auto-update
-liftgate-core              -> liftgate-server, liftgate-harness, liftgate-auto-update
+liftgate-core              -> liftgate-cli-args, liftgate-server, liftgate-harness, liftgate-auto-update
+liftgate-tui               -> liftgate-cli-args
+liftgate-cli-args          -> liftgate-session-aliases, liftgate-config-defaults
+liftgate-types             -> liftgate-config-defaults
+liftgate-harness           -> liftgate-session-aliases
+liftgate-core, liftgate-server, liftgate-harness -> liftgate-executable-path, liftgate-proxy-env
+liftgate-http-transport    -> liftgate-proxy-env
+liftgate-core, liftgate-tui, liftgate-auto-update-tui -> liftgate-display-format
+liftgate-core, liftgate-tui -> liftgate-transfer-progress
 liftgate-auto-update       -> liftgate-harness
 liftgate-server            -> liftgate-provider-registry, liftgate-provider-http,
                               liftgate-provider-quota, liftgate-provider-stateful,
@@ -217,7 +232,7 @@ liftgate-server -> liftgate-acp-banners
 liftgate-tool-parser -> liftgate-v4a
 liftgate-prompt-compact -> liftgate-ts-sdk-compact
 liftgate-provider-quota    -> liftgate-provider-stateful (process supervision, JSON-RPC)
-all of the above           -> liftgate-types -> liftgate-tool-parser,
+liftgate-types             -> liftgate-tool-parser,
                               liftgate-prompt-compact, liftgate-codemode-js
 ```
 

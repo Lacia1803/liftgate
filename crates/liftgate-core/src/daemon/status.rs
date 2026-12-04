@@ -4,6 +4,7 @@ use super::*;
 #[serde(rename_all = "snake_case")]
 pub enum GatewayStatusMode {
     Managed,
+    Starting,
     External,
     Remote,
     Offline,
@@ -14,6 +15,7 @@ impl GatewayStatusMode {
     pub const fn status_label(self) -> &'static str {
         match self {
             Self::Managed => "running (managed)",
+            Self::Starting => "starting (managed)",
             Self::External => "running (external)",
             Self::Remote => "running (remote)",
             Self::Offline => "stopped",
@@ -24,6 +26,7 @@ impl GatewayStatusMode {
     pub const fn pill_text(self) -> &'static str {
         match self {
             Self::Managed => "ONLINE · MANAGED",
+            Self::Starting => "STARTING · MANAGED",
             Self::External => "ONLINE · EXTERNAL",
             Self::Remote => "ONLINE · REMOTE",
             Self::Offline => "OFFLINE",
@@ -137,10 +140,11 @@ pub async fn inspect_gateway_status(
             let api_key = resolve_client_api_key(args.api_key.as_deref(), daemon.as_ref(), listen);
 
             let client = GatewayClient::new(listen, api_key.clone());
-            let healthy = client.check_health(Duration::from_millis(800)).await;
             let managed_alive = daemon
                 .as_ref()
                 .is_some_and(|d| d.listen == listen && is_pid_alive(d.pid));
+            let starting = managed_alive && daemon.as_ref().is_some_and(|d| d.phase.is_starting());
+            let healthy = !starting && client.check_health(Duration::from_millis(800)).await;
             let telemetry = if healthy {
                 client.fetch_telemetry().await.ok()
             } else {
@@ -152,7 +156,9 @@ pub async fn inspect_gateway_status(
                 None
             };
 
-            let mode = if healthy && managed_alive {
+            let mode = if starting {
+                GatewayStatusMode::Starting
+            } else if healthy && managed_alive {
                 GatewayStatusMode::Managed
             } else if healthy {
                 GatewayStatusMode::External

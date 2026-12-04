@@ -5,11 +5,11 @@ use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::Duration;
 
-use liftgate_harness::merge_endpoint_no_proxy;
 use liftgate_harness::opencode::{
     OpenCodeInvocationKind, classify_opencode_invocation, has_negated_opencode_flag,
     merge_opencode_flag, parse_opencode_major_version, strip_opencode_flag,
 };
+use liftgate_proxy_env::merge_endpoint_no_proxy;
 use serde_json::{Map, Value};
 use tokio::process::Command;
 

@@ -460,6 +460,78 @@ pub(super) async fn handle_set_cache_config<B: AcpBackend>(
     Json(summary).into_response()
 }
 
+fn private_dashboard_denial(
+    headers: &HeaderMap,
+    uri: &Uri,
+    api_key: Option<&str>,
+) -> Option<Response> {
+    if let Err(err) = check_auth_with_query(headers, uri, api_key) {
+        return Some(err.into_openai_response());
+    }
+    // These reads expose account or filesystem metadata, so a cross-origin page must
+    // not trigger one. Browsers send `GET`s without `Origin` (and to a plain-HTTP host without
+    // `Sec-Fetch-*`), so a keyless gateway also requires a host DNS rebinding cannot reach,
+    // whoever asks.
+    let keyed = api_key.is_some();
+    let host = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .or_else(|| uri.authority().map(|a| a.as_str()))
+        .unwrap_or_default();
+    if !(keyed || rebinding_safe_host(host))
+        || !dashboard_origin_ok(headers, keyed)
+        || !dashboard_client_ok(headers, host, keyed)
+    {
+        return Some(forbidden_origin_response());
+    }
+    None
+}
+
+pub(super) async fn handle_get_launchers<B: AcpBackend>(
+    State(state): State<AppState<B>>,
+    inventory: Option<axum::Extension<InspectLaunchers>>,
+    local: Option<axum::Extension<LocalDashboard>>,
+    headers: HeaderMap,
+    uri: Uri,
+) -> Response {
+    if let Some(response) =
+        private_dashboard_denial(&headers, &uri, state.config.api_key.as_deref())
+    {
+        return response;
+    }
+    let Some(axum::Extension(inspect)) = inventory else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let local_titles = local.is_some_and(|axum::Extension(LocalDashboard(local))| local)
+        && launcher_titles_allowed(&headers);
+    match tokio::task::spawn_blocking(move || inspect(local_titles)).await {
+        Ok(Some(rows)) => Json(rows).into_response(),
+        _ => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+// Titles can contain personal conversation content. A separate loopback origin can inspect
+// launcher metadata, while only the gateway's own page and local non-browser clients see titles.
+fn launcher_titles_allowed(headers: &HeaderMap) -> bool {
+    let Some(host) = headers
+        .get(header::HOST)
+        .and_then(|value| value.to_str().ok())
+    else {
+        return false;
+    };
+    is_loopback_host(&authority_host(host))
+        && headers.get(header::ORIGIN).is_none_or(|origin| {
+            origin
+                .to_str()
+                .ok()
+                .and_then(|value| value.strip_prefix("http://"))
+                .is_some_and(|authority| authority.eq_ignore_ascii_case(host))
+        })
+        && headers
+            .get("sec-fetch-site")
+            .is_none_or(|site| site == "same-origin" || site == "none")
+}
+
 /// `GET /api/telemetry/quota[?provider=<id>][&refresh=1]`: plan quota of every enabled
 /// stateful provider, read through its official CLI. Per-provider failures are reported inside
 /// the body, so the endpoint answers `200` whenever the request itself is valid.
@@ -468,24 +540,10 @@ pub(super) async fn handle_get_quota<B: AcpBackend>(
     headers: HeaderMap,
     uri: Uri,
 ) -> Response {
-    if let Err(err) = check_auth_with_query(&headers, &uri, state.config.api_key.as_deref()) {
-        return err.into_openai_response();
-    }
-    // Every read may start provider CLIs and returns account data, so a cross-origin page must
-    // not trigger one. Browsers send `GET`s without `Origin` (and to a plain-HTTP host without
-    // `Sec-Fetch-*`), so a keyless gateway also requires a host DNS rebinding cannot reach,
-    // whoever asks.
-    let keyed = state.config.api_key.is_some();
-    let host = headers
-        .get(header::HOST)
-        .and_then(|v| v.to_str().ok())
-        .or_else(|| uri.authority().map(|a| a.as_str()))
-        .unwrap_or_default();
-    if !(keyed || rebinding_safe_host(host))
-        || !dashboard_origin_ok(&headers, keyed)
-        || !quota_client_ok(&headers, host, keyed)
+    if let Some(response) =
+        private_dashboard_denial(&headers, &uri, state.config.api_key.as_deref())
     {
-        return forbidden_origin_response();
+        return response;
     }
     // `?provider=` names no provider: rejected, never read as "every provider".
     let only = match raw_query_param(&uri, "provider") {
@@ -522,16 +580,16 @@ fn raw_query_param<'a>(uri: &'a Uri, key: &str) -> Option<&'a str> {
 
 /// Header the dashboard sends with quota reads, and that direct clients of a keyless gateway
 /// on a non-loopback address must send too (any value).
-const QUOTA_CLIENT_HEADER: &str = "x-liftgate-client";
+const DASHBOARD_CLIENT_HEADER: &str = "x-liftgate-client";
 
 /// Over plain HTTP to a non-loopback address, a browser sends neither `Origin` nor
 /// `Sec-Fetch-Site` on a cross-site no-CORS `GET` (`<img src>`), so any page could start the
 /// CLIs of a keyless gateway there; and a page on another port of the same address is
 /// `same-site`. Without `Origin`, such a request must be `same-origin` (or user-initiated,
-/// `none`) or carry [`QUOTA_CLIENT_HEADER`], which a no-CORS request cannot send: a page can
+/// `none`) or carry [`DASHBOARD_CLIENT_HEADER`], which a no-CORS request cannot send: a page can
 /// only add it after a CORS preflight, and then its `Origin` shows. Loopback hosts are exempt:
 /// browsers always send `Sec-Fetch-Site` to them, and loopback pages may use the gateway.
-fn quota_client_ok(headers: &HeaderMap, host: &str, api_key_configured: bool) -> bool {
+fn dashboard_client_ok(headers: &HeaderMap, host: &str, api_key_configured: bool) -> bool {
     let site = headers
         .get("sec-fetch-site")
         .and_then(|v| v.to_str().ok())
@@ -542,7 +600,7 @@ fn quota_client_ok(headers: &HeaderMap, host: &str, api_key_configured: bool) ->
         || site.eq_ignore_ascii_case("none")
         || is_loopback_host(&authority_host(host))
         || headers
-            .get(QUOTA_CLIENT_HEADER)
+            .get(DASHBOARD_CLIENT_HEADER)
             .is_some_and(|v| !v.is_empty())
 }
 
@@ -557,4 +615,23 @@ pub(super) fn telemetry_error(status: StatusCode, kind: &'static str, message: S
         })),
     )
         .into_response()
+}
+
+#[cfg(test)]
+mod launcher_tests {
+    use super::*;
+
+    #[test]
+    fn local_titles_follow_the_gateway_origin() {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, "127.0.0.1:8787".parse().unwrap());
+        assert!(launcher_titles_allowed(&headers));
+        headers.insert(header::ORIGIN, "http://127.0.0.1:8788".parse().unwrap());
+        assert!(!launcher_titles_allowed(&headers));
+        headers.insert(header::ORIGIN, "http://127.0.0.1:8787".parse().unwrap());
+        assert!(launcher_titles_allowed(&headers));
+        headers.remove(header::ORIGIN);
+        headers.insert("sec-fetch-site", "same-site".parse().unwrap());
+        assert!(!launcher_titles_allowed(&headers));
+    }
 }

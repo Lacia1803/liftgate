@@ -169,7 +169,7 @@ lg pi --list-models                         # list models registered on Liftgate
 
 # Desktop GUI apps (Windows MSIX/Squirrel/standalone, macOS .app bundles, Linux .deb/Flatpak/AppImage)
 lg codex-app                                # alias: `lg cxa` or `lg cx --app` (isolated CODEX_HOME + --user-data-dir)
-lg codex-app --ephemeral                    # use a disposable Electron profile deleted when the window closes
+lg codex-app --ephemeral                    # discard both Codex history and Electron data when the window closes
 lg claude-desktop                           # alias: `lg cd` or `lg cc --desktop` (scoped 3P profile, auto-restored on exit)
 lg claude-desktop --restart-app             # gracefully restart a running Claude Desktop instance into Liftgate
 lg claude-desktop --restore                 # manually replay rollback journals if needed
@@ -201,7 +201,7 @@ lg claude-desktop --restore                 # manually replay rollback journals 
 - Scoped environment variables and temporary settings/catalog files (under
   `~/.liftgate/ephemeral/`) apply **only** to the spawned child process and are
   deleted immediately when the CLI exits.
-- **Codex App (`lg cxa`)** synthesizes a physical session `CODEX_HOME` (merging
+- **Codex App (`lg cxa`)** reuses `desktop/sessions/codex-app-default/codex-home` under the Liftgate state directory, keeping threads, archives and workspace history across launches. Each launch regenerates its gateway configuration (merging
   `~/.codex/config.toml` read-only with `cli_auth_credentials_store = "file"`,
   `forced_login_method = "api"`, and a dedicated API-key `auth.json` so ChatGPT
   OAuth tokens never leak, without ever modifying `~/.codex`) and passes
@@ -209,13 +209,14 @@ lg claude-desktop --restore                 # manually replay rollback journals 
   MSIX packages on Windows via headless in-container `Invoke-CommandInDesktopPackage`
   so `CODEX_HOME` survives the COM boundary while preserving `HOME` /
   `USERPROFILE` / `APPDATA` for child `git`, `cargo`, and `ssh` shells).
-- **Claude Desktop (`lg cd`)** snapshots existing `Claude` / `Claude-3p` state
+- The dashboard’s **Launcher data** page lists data directories on the gateway host. When opened on the loopback gateway’s own origin, the dashboard also shows recent titles from the Codex CLI and Codex App indexes. Use `lg cxa --history-profile <ID>` to reopen a surviving older home in place. Older homes already deleted on exit cannot be recovered by Liftgate.
+- **Claude Desktop (`lg cd` or `lg ccd`)** snapshots existing `Claude` / `Claude-3p` state
   into an atomic rollback journal (`~/.liftgate/desktop-journals/`), activates a
   scoped Third-Party Inference (`deploymentMode: "3p"`) profile pointed at
   `/claude-desktop` (including Windows MSIX `LocalCache` and Linux Flatpak
   paths), watches the GUI process in the background, and surgically restores the
   original `deploymentMode` and profile library when Claude Desktop closes
-  (preserving any `mcpServers` or preferences edited during the session).
+  while keeping conversations and preferences written to the 3P data directory.
 - By default both launch in autonomous mode (`--dangerously-bypass-approvals-and-sandbox`
   for Codex, `--dangerously-skip-permissions` for Claude Code); pass
   `--no-bypass` (or explicit permission/sandbox flags) to keep standard prompts.

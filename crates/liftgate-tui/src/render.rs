@@ -10,6 +10,13 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use comfy_table::Cell;
+use liftgate_cli_args::{
+    AgyArgs, AgyCommand, AgyInstallArgs, AgyLoginArgs, AgyStatusArgs, AgyUpdateArgs, AliasArgs,
+    AutoUpdateArgs, AutoUpdateCommand, ClaudeArgs, ClaudeDesktopArgs, CodexAppArgs, CodexArgs,
+    ConfigArgs, DoctorArgs, DshArgs, LogsArgs, ModelsArgs, OmpArgs, OpencodeArgs, PiArgs,
+    ProviderArgs, ProviderCommand, ProxyArgs, RemoteArgs, RestartArgs, ServeArgs, StartArgs,
+    StatusArgs, UiArgs, UpgradeArgs, invoked_bin_name,
+};
 use liftgate_core::{
     agy_manager::{
         AgyAuthStatus, AgyInstallOutcome, AgyInstallStatus, AgyUpdateOutcome, AgyUpdateStatus,
@@ -20,13 +27,6 @@ use liftgate_core::{
     auto_update::{
         apply_interval_change, apply_targets_toggle, execute_manual_auto_update_run,
         inspect_auto_update_status, reset_to_defaults,
-    },
-    cli::{
-        AgyArgs, AgyCommand, AgyInstallArgs, AgyLoginArgs, AgyStatusArgs, AgyUpdateArgs, AliasArgs,
-        AutoUpdateArgs, AutoUpdateCommand, ClaudeArgs, ClaudeDesktopArgs, CodexAppArgs, CodexArgs,
-        ConfigArgs, DoctorArgs, DshArgs, LogsArgs, ModelsArgs, OmpArgs, OpencodeArgs, PiArgs,
-        ProviderArgs, ProviderCommand, ProxyArgs, RemoteArgs, RestartArgs, ServeArgs, StartArgs,
-        StatusArgs, UiArgs, UpgradeArgs, invoked_bin_name,
     },
     client::GatewayClient,
     config_sync::execute_config_sync,
@@ -44,13 +44,14 @@ use liftgate_core::{
         ProviderTestRow, RegistrySource, SecretInput, execute_provider_command,
     },
     state::{DaemonState, EffectiveTargetMode, StatePaths, resolve_effective_target_mode},
-    upgrade::{TransferProgress, execute_upgrade_with_progress},
+    upgrade::execute_upgrade_with_progress,
 };
 use liftgate_types::telemetry::{ProviderReadiness, TaskPhase, TaskProtocol};
 use serde_json::json;
 use tokio::sync::watch;
 
 use crate::ui::{self, Spinner, Tone, TransferProgressDisplay};
+use liftgate_transfer_progress::TransferProgress;
 
 pub async fn run_start(state_paths: &StatePaths, args: StartArgs) -> Result<(), CliError> {
     let sp = Spinner::start(format!(
@@ -189,7 +190,9 @@ pub async fn run_status(state_paths: &StatePaths, args: StatusArgs) -> Result<()
 
     let pill_tone = match report.mode {
         GatewayStatusMode::Managed => Tone::Ok,
-        GatewayStatusMode::External | GatewayStatusMode::Remote => Tone::Info,
+        GatewayStatusMode::Starting | GatewayStatusMode::External | GatewayStatusMode::Remote => {
+            Tone::Info
+        }
         GatewayStatusMode::Offline => Tone::Err,
     };
     ui::banner(

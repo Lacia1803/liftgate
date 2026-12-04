@@ -17,9 +17,9 @@ export interface Resource<T> {
  * drops the previous data, while `reload()` refetches in place so the view
  * never flashes back to a skeleton. A 404 resolves to `unsupported`.
  */
-export function useResource<T>(load: (() => Promise<T>) | null, key: string): Resource<T> {
+export function useResource<T>(load: (() => Promise<T>) | null, key: string | object): Resource<T> {
   const [state, setState] = useState<{
-    key: string;
+    key: string | object;
     status: ResourceStatus;
     data: T | null;
     error: string | null;

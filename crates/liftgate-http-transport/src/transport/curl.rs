@@ -110,14 +110,7 @@ fn new_curl_command(req: &HttpRequestSpec) -> Command {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     if req.force_direct_proxy && req.proxy.is_none() {
-        for key in [
-            "HTTP_PROXY",
-            "HTTPS_PROXY",
-            "ALL_PROXY",
-            "http_proxy",
-            "https_proxy",
-            "all_proxy",
-        ] {
+        for &key in liftgate_proxy_env::OUTBOUND_PROXY_ENV_KEYS {
             cmd.env_remove(key);
         }
     }

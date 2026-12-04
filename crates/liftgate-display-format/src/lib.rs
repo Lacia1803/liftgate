@@ -90,6 +90,12 @@ pub fn format_relative_ms(timestamp_ms: u64, now_ms: u64) -> String {
     if timestamp_ms == 0 {
         return "—".to_owned();
     }
+    format_elapsed_ms(timestamp_ms, now_ms)
+}
+
+/// Formats elapsed time relative to a known timestamp, including the Unix epoch.
+#[must_use]
+pub fn format_elapsed_ms(timestamp_ms: u64, now_ms: u64) -> String {
     let delta_secs = now_ms.saturating_sub(timestamp_ms) / 1_000;
     if delta_secs < 5 {
         "just now".to_owned()
@@ -122,7 +128,8 @@ pub fn progress_bar(filled: usize, total: usize, width: usize) -> String {
         return String::new();
     }
     let clamped_total = total.max(1);
-    let ratio = (filled.min(clamped_total) * width) / clamped_total;
+    let ratio =
+        ((filled.min(clamped_total) as u128 * width as u128) / clamped_total as u128) as usize;
     let active = "▰".repeat(ratio);
     let empty = "▱".repeat(width.saturating_sub(ratio));
     format!("{active}{empty}")
@@ -131,6 +138,18 @@ pub fn progress_bar(filled: usize, total: usize, width: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn epoch_and_missing_timestamp_remain_distinct() {
+        assert_eq!(format_relative_ms(0, 60_000), "—");
+        assert_eq!(format_elapsed_ms(0, 60_000), "1m ago");
+    }
+
+    #[test]
+    fn progress_scaling_handles_large_totals() {
+        assert_eq!(progress_bar(usize::MAX, usize::MAX, 3), "▰▰▰");
+        assert_eq!(progress_bar(1, 2, 3), "▰▱▱");
+    }
 
     #[test]
     fn formats_durations_tokens_bytes_and_relative_timestamps_cleanly() {

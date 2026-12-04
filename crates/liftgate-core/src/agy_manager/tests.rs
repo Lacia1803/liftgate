@@ -549,7 +549,7 @@ fn bare_agy_login_target_honors_builtin_agy_profile_and_cli_proxy_precedence() {
         profile_target.proxy.as_ref().map(ProxyUrl::as_str),
         Some("http://127.0.0.1:9123")
     );
-    let expected_bin = liftgate_server::platform::canonicalize_clean(&fake_bin);
+    let expected_bin = liftgate_executable_path::canonicalize_clean(&fake_bin);
     assert_eq!(
         profile_target.binary_path.as_deref(),
         Some(expected_bin.as_path())

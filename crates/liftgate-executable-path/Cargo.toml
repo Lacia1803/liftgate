@@ -1,0 +1,11 @@
+[package]
+name = "liftgate-executable-path"
+description = "Cross-platform executable discovery and path normalization"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+dunce.workspace = true
