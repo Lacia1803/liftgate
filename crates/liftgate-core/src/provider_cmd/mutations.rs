@@ -123,7 +123,7 @@ pub(super) async fn add_provider(
                 .get(&from_id)
                 .cloned()
                 .ok_or_else(|| unknown_provider(&from_id))?;
-            src.data_dir = None;
+            liftgate_provider_instances::detach_state_dir(&mut src);
             Some(src)
         }
         None => None,
@@ -141,13 +141,14 @@ pub(super) async fn add_provider(
         })
         .transpose()?;
 
-    let id = match args.id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    let explicit_id = args.id.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let id = match explicit_id {
         Some(raw) => parse_provider_id(raw)?,
         None => {
             let driver = explicit_driver
                 .or_else(|| cloned_from.as_ref().map(|p| p.driver))
                 .ok_or(CliError::ProviderAddNeedsIdOrDriver)?;
-            reg.next_default_instance_id(driver)
+            reg.fresh_instance_id(driver).map_err(registry_error)?
         }
     };
 
@@ -171,9 +172,7 @@ pub(super) async fn add_provider(
             }
             None => {
                 let driver = driver_for(&id, args.driver.as_deref())?;
-                let mut profile = ProviderProfileConfig::builtin(id.clone(), driver);
-                profile.display_name = driver.default_instance_display_name(&id);
-                profile
+                liftgate_provider_instances::new_instance(id.clone(), driver)
             }
         },
     };
@@ -250,8 +249,18 @@ pub(super) async fn add_provider(
     };
 
     let saved_profile = profile.clone();
-    reg.upsert_provider(profile, secret_to_store)
-        .map_err(registry_error)?;
+    if explicit_id.is_none() {
+        // The dashboard may have taken the chosen ID while a key was being typed: never overwrite.
+        if !reg
+            .create_provider(profile, secret_to_store)
+            .map_err(registry_error)?
+        {
+            return Err(CliError::ProviderIdTaken { id: id.to_string() });
+        }
+    } else {
+        reg.upsert_provider(profile, secret_to_store)
+            .map_err(registry_error)?;
+    }
     if args.make_active {
         reg.set_active_provider(&id).map_err(registry_error)?;
     }
@@ -287,7 +296,7 @@ pub(super) async fn login_provider(
         let settings = state_paths.read_settings()?;
         let data_dir = reg.resolved_data_dir(&profile);
         if let Some(ref dir) = data_dir {
-            liftgate_server::agy_instances::ensure_instance_dir(dir).map_err(|source| {
+            liftgate_provider_instances::ensure_instance_dir(dir).map_err(|source| {
                 CliError::StateIo {
                     path: dir.clone(),
                     source,
@@ -301,7 +310,7 @@ pub(super) async fn login_provider(
             .or_else(|| resolve_effective_agy_bin(None, &settings))
             .ok_or(CliError::AgyBinaryNotFound)?;
         let extra_args =
-            liftgate_server::agy_instances::build_agy_extra_args(&profile, data_dir.as_deref());
+            liftgate_provider_instances::build_agy_extra_args(&profile, data_dir.as_deref());
         let mut argv = vec![
             std::ffi::OsString::from("acp"),
             std::ffi::OsString::from("--login"),
@@ -342,7 +351,7 @@ pub(super) async fn login_provider(
         }
         let data_dir = reg.resolved_data_dir(&profile);
         if let Some(ref dir) = data_dir {
-            liftgate_server::agy_instances::ensure_instance_dir(dir).map_err(|source| {
+            liftgate_provider_instances::ensure_instance_dir(dir).map_err(|source| {
                 CliError::StateIo {
                     path: dir.clone(),
                     source,

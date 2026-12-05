@@ -232,6 +232,25 @@ impl QuotaCache {
         });
     }
 
+    /// Last completed answer for exactly this probe, even while a replacement is running.
+    /// A cache-only dashboard poll never starts a CLI or waits for one.
+    pub fn cached<S: Hash>(
+        &self,
+        id: &str,
+        source: &S,
+        probe: &QuotaProbe,
+    ) -> Option<PendingQuota> {
+        let key = fingerprint(source, probe);
+        let slots = lock(&self.slots);
+        let entry = slots.get(id)?.entry(key)?;
+        Some(PendingQuota {
+            answer: Answer::Ready(QuotaReading {
+                cached: true,
+                ..entry.reading.clone()
+            }),
+        })
+    }
+
     /// Hands `provider_id`'s quota read to the cache now, without waiting: a fresh cached answer
     /// while the source and probe are unchanged, a queued or running read of the same probe to
     /// join, or a new read. `force` skips the TTL: it takes only an answer, or joins only a

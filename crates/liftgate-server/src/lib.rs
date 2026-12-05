@@ -11,6 +11,7 @@ pub mod platform;
 pub mod provider_runtime;
 pub mod quota;
 pub mod routes;
+pub mod scheduler;
 pub mod session_pool;
 pub mod spill_store;
 pub mod telemetry;

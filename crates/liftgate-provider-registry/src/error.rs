@@ -10,6 +10,8 @@ use crate::persist::PersistError;
 /// continuation history, unreadable state files, and failed writes.
 #[derive(Debug, Error)]
 pub enum ProviderRegistryError {
+    #[error("provider instance ID limit reached")]
+    InstanceLimit,
     #[error("unknown provider `{provider_id}`")]
     UnknownProvider { provider_id: String },
 

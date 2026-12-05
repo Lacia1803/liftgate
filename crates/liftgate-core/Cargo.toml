@@ -11,6 +11,7 @@ repository.workspace = true
 default = []
 
 [dependencies]
+liftgate-provider-instances = { workspace = true }
 liftgate-transfer-progress.workspace = true
 liftgate-proxy-env.workspace = true
 liftgate-display-format.workspace = true

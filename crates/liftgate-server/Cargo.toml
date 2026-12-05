@@ -15,6 +15,7 @@ test-support = [
 ]
 
 [dependencies]
+liftgate-provider-instances = { workspace = true }
 liftgate-proxy-env.workspace = true
 liftgate-executable-path.workspace = true
 liftgate-launcher-history.workspace = true
@@ -26,6 +27,8 @@ liftgate-context-capture = { workspace = true }
 liftgate-media-retention = { workspace = true }
 liftgate-provider-http = { workspace = true }
 liftgate-provider-quota = { workspace = true }
+liftgate-scheduler = { workspace = true }
+liftgate-task-runner = { workspace = true }
 liftgate-provider-registry = { workspace = true }
 liftgate-provider-stateful = { workspace = true }
 liftgate-tool-failures = { workspace = true }

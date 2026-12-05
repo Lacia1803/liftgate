@@ -195,6 +195,9 @@ pub struct ProviderQuota {
     /// Served from the gateway's short-lived cache.
     #[serde(default)]
     pub cached: bool,
+    /// Managed by the wheel (false when paused). Absent for on-demand profiles.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background_refresh: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshot: Option<QuotaSnapshot>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

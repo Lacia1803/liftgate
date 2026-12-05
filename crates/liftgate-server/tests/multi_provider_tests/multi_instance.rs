@@ -533,7 +533,7 @@ async fn upsert_and_remove_evict_agy_backend_and_warm_sessions() {
 }
 
 #[tokio::test]
-async fn provider_templates_suggest_incremental_ids_and_isolated_dirs() {
+async fn provider_templates_suggest_incremental_ids_and_isolated_dirs() -> std::io::Result<()> {
     let dir = std::env::temp_dir().join(format!("lg-templates-test-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
 
@@ -578,7 +578,8 @@ async fn provider_templates_suggest_incremental_ids_and_isolated_dirs() {
             .contains("agy-2")
     );
 
-    // Add `agy-2` -> next template should suggest `agy-3`.
+    // A retained login directory and an existing profile must both be skipped.
+    std::fs::create_dir_all(dir.join("providers/agy-3"))?;
     let agy2 = ProviderProfileConfig::builtin(
         ProviderId::try_new("agy-2").unwrap(),
         ProviderDriverKind::AgyAcp,
@@ -612,9 +613,9 @@ async fn provider_templates_suggest_incremental_ids_and_isolated_dirs() {
         .iter()
         .find(|t| t["driver"] == "agy_acp")
         .unwrap();
-    assert_eq!(agy_tpl2["suggested_id"], "agy-3");
+    assert_eq!(agy_tpl2["suggested_id"], "agy-4");
 
-    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::remove_dir_all(&dir)
 }
 
 #[tokio::test]

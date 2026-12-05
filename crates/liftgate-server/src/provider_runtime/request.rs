@@ -436,6 +436,7 @@ pub(super) fn reject_before_task(
         response_id.to_owned(),
         protocol,
         Some(resolved.profile.id.as_str()),
+        Some(resolved.route),
         Some(resolved.optimization.mode()),
         req,
         liftgate_types::error::format_error_chain(&err),

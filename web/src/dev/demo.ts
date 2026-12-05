@@ -10,6 +10,7 @@ import type {
   UsageRange,
 } from "@/lib/api";
 import { ApiError } from "@/lib/api";
+import { demoScheduler } from "./scheduler";
 import type {
   AvailableModel,
   CacheTelemetrySummary,
@@ -814,6 +815,7 @@ function buildTasks(): TaskSnapshot[] {
       const cachedRead = miss ? (turn === 1 ? 0 : between(2000, 9000)) : Math.round(prompt * (0.9 + rand() * 0.08));
       const pending = calls.some((c) => c.status === "pending");
       const task: TaskSnapshot = {
+        provider_id: "agy",
         task_id: taskId,
         protocol: session.harness === "claude-code" ? "anthropic_messages" : "openai_responses",
         stream: true,
@@ -1336,6 +1338,19 @@ function buildUsageHistory(): DemoUsageEvent[] {
   return events;
 }
 
+/** Demo routing: each harness reaches its instance the way a real setup might. */
+const DEMO_ROUTES: Readonly<Record<string, Pick<TaskSnapshot, "provider_id" | "route">>> = {
+  codex: { provider_id: "codex-app-server", route: "path" },
+  "claude-code": { provider_id: "agy", route: "session_pin" },
+  opencode: { provider_id: "agy", route: "default" },
+  omp: { provider_id: "grok-acp", route: "header" },
+};
+
+function demoRouted(task: TaskSnapshot): TaskSnapshot {
+  if (task.provider_id === "unresolved") return task;
+  return { ...task, ...(DEMO_ROUTES[task.harness_profile ?? ""] ?? { route: "default" }) };
+}
+
 const HOUR = 3_600_000;
 
 /** Plan quota as the three stateful providers report it (shapes from real CLI answers). */
@@ -1428,6 +1443,7 @@ function demoQuota(now: number, refresh: boolean): QuotaReport {
 }
 
 export function createDemoClient(): GatewayClient {
+  const schedulerStart = performance.now();
   let tasks = buildTasks();
   const usageHistory = buildUsageHistory();
   const customPrices = new Map<string, ModelPrice>();
@@ -2109,8 +2125,8 @@ export function createDemoClient(): GatewayClient {
       tool_call_telemetry: { ...toolSummary },
       context_capture: { ...contextSummary },
       usage: usageReport().summary,
-      active_tasks: active,
-      recent_tasks: done.slice(0, 100).map((task) => ({ ...task, cost_usd: taskCost(task) })),
+      active_tasks: active.map(demoRouted),
+      recent_tasks: done.slice(0, 100).map((task) => demoRouted({ ...task, cost_usd: taskCost(task) })),
       available_models: MODELS,
     };
   };
@@ -2310,6 +2326,17 @@ export function createDemoClient(): GatewayClient {
         })),
       });
     },
+    addDriverInstance(driver) {
+      const source = DEMO_PROVIDERS.find(p => p.driver === driver);
+      if (!source) return Promise.reject(new Error("Unknown driver"));
+      let n = 2;
+      while (DEMO_PROVIDERS.some(p => p.id === source.id + "-" + n)) n++;
+      const id = source.id + "-" + n;
+      DEMO_PROVIDERS.push({ ...source, id, display_name: id, active: false, is_builtin: false, builtin: false,
+        isolated_state: ["agy_acp", "codex_app_server"].includes(driver), enabled: true });
+      return wait({ provider_id: id });
+    },
+    openInstanceLogin() { return Promise.reject(new Error("Demo mode")); },
     upsertProvider(profile) {
       const existing = DEMO_PROVIDERS.findIndex((x) => x.id === profile.id);
       const next: ProviderTelemetrySummary = {
@@ -2453,6 +2480,7 @@ export function createDemoClient(): GatewayClient {
         { launcher: "dsh", path: "~/.dsh", present: false, profile_id: null },
       ] };
     },
+    scheduler: async () => demoScheduler(schedulerStart),
     quota(options: { provider?: string; refresh?: boolean } = {}): Promise<QuotaReport> {
       const all = demoQuota(Date.now(), options.refresh ?? false).providers;
       const providers = options.provider ? all.filter((p) => p.provider_id === options.provider) : all;

@@ -1,6 +1,19 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512" fill="none">
-  <rect x="24" y="24" width="464" height="464" rx="108" fill="#141413"/>
-  <rect x="30" y="30" width="452" height="452" rx="102" stroke="#2E2D2A" stroke-width="6"/>
-  <path d="M124 384V164C124 141.909 141.909 124 164 124H348C370.091 124 388 141.909 388 164V384H340V176C340 173.791 338.209 172 336 172H176C173.791 172 172 173.791 172 176V384H124Z" fill="#FAF9F5"/>
-  <path d="M256 204L324 272L292 304L278 290V384H234V290L220 304L188 272L256 204Z" fill="#D97757"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
+  <!-- Liftgate: a gate whose lintel lifts. Drawn on a 64-unit grid. -->
+  <defs>
+    <linearGradient id="tile" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#f4f8fe"/>
+      <stop offset="1" stop-color="#dae6f8"/>
+    </linearGradient>
+    <linearGradient id="beam" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#4b91ed"/>
+      <stop offset="1" stop-color="#2463bd"/>
+    </linearGradient>
+  </defs>
+  <g transform="translate(24 24) scale(7.25)">
+    <rect x="0.5" y="0.5" width="63" height="63" rx="14" fill="url(#tile)" stroke="#0f1115" stroke-opacity="0.1"/>
+    <rect x="15" y="28" width="9" height="23" rx="2.5" fill="#17345f"/>
+    <rect x="40" y="28" width="9" height="23" rx="2.5" fill="#17345f"/>
+    <rect x="10" y="14" width="44" height="8" rx="2.5" fill="url(#beam)"/>
+  </g>
 </svg>

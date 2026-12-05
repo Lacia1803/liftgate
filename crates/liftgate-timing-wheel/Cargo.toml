@@ -1,0 +1,8 @@
+[package]
+name = "liftgate-timing-wheel"
+description = "Reference-counted entries and one-shot callbacks on a hierarchical timing wheel"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true

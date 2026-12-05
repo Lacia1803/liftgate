@@ -11,6 +11,7 @@ repository.workspace = true
 default = []
 
 [dependencies]
+liftgate-provider-instances = { workspace = true }
 liftgate-provider-registry = { workspace = true }
 liftgate-types = { workspace = true }
 thiserror = { workspace = true }

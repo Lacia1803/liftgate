@@ -115,7 +115,7 @@ echo '{"status":"SUCCESS","command":{"data":{"groups":[{"name":"Gemini Models","
         config: GatewayRuntimeConfig {
             title_model_file: None,
             spill_dir: None,
-            settings_path: None,
+            settings_path: Some(dir.join("settings.json")),
             default_model: ModelId::fallback_primary(),
             acp_mode: AcpModeId::try_new("agent").unwrap(),
             api_key: None,
@@ -156,6 +156,129 @@ echo '{"status":"SUCCESS","command":{"data":{"groups":[{"name":"Gemini Models","
             (status, serde_json::from_slice::<Value>(&body).unwrap())
         }
     };
+
+    // A cold cache-only request never starts a CLI, even with refresh=1.
+    let (_, cold) = get("/api/telemetry/quota?cache_only=1&refresh=1").await;
+    assert_eq!(cold["providers"], serde_json::json!([]));
+    if std::env::var("LIFTGATE_QUOTA_WARMUP").as_deref() != Ok("0") {
+        use liftgate_server::scheduler::{Completion, Details, UpdateJob};
+        struct BusyUpdater;
+        impl UpdateJob for BusyUpdater {
+            fn initial_secs(&self) -> u32 {
+                0
+            }
+            fn refresh_period(&self) -> Option<u32> {
+                Some(900)
+            }
+            fn sweep(&self) -> std::pin::Pin<Box<dyn Future<Output = Completion> + Send + '_>> {
+                Box::pin(async {
+                    Completion {
+                        status: "deferred_busy",
+                        details: Some(Details {
+                            targets: vec![],
+                            reason: Some("active session".into()),
+                        }),
+                        retry_secs: Some(60),
+                    }
+                })
+            }
+        }
+        // A file from before auto-update joined the wheel keeps its policies.
+        let legacy = serde_json::json!({"tick_ms":500,"slots":64,"concurrency":3,
+          "defaults":{"quota":{"enabled":true,"period_secs":300,"jitter_secs":30},
+          "session-cleanup":{"enabled":true,"period_secs":90,"jitter_secs":0}},"overrides":{}});
+        std::fs::write(dir.join("scheduler.json"), legacy.to_string()).unwrap();
+        let (stop, stopped) = tokio::sync::watch::channel(false);
+        let worker = tokio::spawn(liftgate_server::scheduler::run(
+            state.clone(),
+            stopped,
+            Some(Arc::new(BusyUpdater)),
+        ));
+        // Warming fills the cache with no dashboard read. Profiles with a custom
+        // command stay on demand, so only the installation's agy appears.
+        let warmed = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let (_, report) = get("/api/telemetry/quota?cache_only=1").await;
+                if report["providers"]
+                    .as_array()
+                    .is_some_and(|p| !p.is_empty())
+                {
+                    break report;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(warmed["providers"].as_array().map(Vec::len), Some(1));
+        let row = &warmed["providers"][0];
+        assert_eq!(row["provider_id"], "agy");
+        assert_eq!(row["background_refresh"], true);
+        assert!(row["snapshot"].is_object());
+
+        let (status, report) = get("/api/telemetry/scheduler").await;
+        assert_eq!(status, StatusCode::OK);
+        let jobs = &report["wheel"]["jobs"];
+        assert_eq!(jobs["session-cleanup"]["policy"]["period_secs"], 90);
+        let update = &jobs["auto-update"];
+        assert_eq!(
+            update["policy"]["period_secs"], 900,
+            "inherits the fleet interval"
+        );
+        assert_eq!(update["last"], "deferred_busy");
+        assert_eq!(update["retry"], true);
+        assert_eq!(update["completed"], 0);
+        assert_eq!(update["details"]["reason"], "active session");
+        assert_eq!(
+            report["updates"],
+            serde_json::json!({"attempts":1,"deferred":1,"updated_targets":0})
+        );
+        assert!(jobs["quota/agy"]["bucket"].is_array());
+        assert!(
+            !report.to_string().contains("fake-agy"),
+            "no commands in snapshots"
+        );
+
+        let post = |origin: &'static str, tick_ms: u32| {
+            let router = router.clone();
+            async move {
+                let body = serde_json::json!({"type":"wheel","tick_ms":tick_ms,"slots":32,"concurrency":2});
+                let resp = router
+                    .oneshot(
+                        Request::builder()
+                            .method("POST")
+                            .uri("/api/telemetry/scheduler")
+                            .header("host", "127.0.0.1:8787")
+                            .header("origin", origin)
+                            .header("content-type", "application/json")
+                            .body(Body::from(body.to_string()))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(resp.headers()["cache-control"], "no-store");
+                resp.status()
+            }
+        };
+        let saved = || std::fs::read_to_string(dir.join("scheduler.json")).unwrap();
+        assert_eq!(
+            post("https://other.invalid", 500).await,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            post("http://127.0.0.1:8787", 0).await,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(saved(), legacy.to_string(), "refused edits are not saved");
+        assert_eq!(post("http://127.0.0.1:8787", 500).await, StatusCode::OK);
+        let config: Value = serde_json::from_str(&saved()).unwrap();
+        assert_eq!(
+            get("/api/telemetry/scheduler").await.1["wheel"]["config"],
+            config
+        );
+        let _ = stop.send_replace(true);
+        assert!(worker.await.is_ok());
+    }
 
     let (status, report) = get("/api/telemetry/quota").await;
     assert_eq!(status, StatusCode::OK, "{report}");

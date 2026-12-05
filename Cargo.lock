@@ -799,6 +799,8 @@ checksum = "cc4e190f5d26ca7051642629da2c52fc03bde85a03197c99408dcd291734c855"
 dependencies = [
  "equivalent",
  "hashbrown",
+ "serde",
+ "serde_core",
 ]
 
 [[package]]
@@ -886,7 +888,7 @@ checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
 
 [[package]]
 name = "liftgate"
-version = "0.3.18"
+version = "0.3.19"
 dependencies = [
  "libc",
  "liftgate-tui",
@@ -897,15 +899,16 @@ dependencies = [
 
 [[package]]
 name = "liftgate-acp-banners"
-version = "0.3.18"
+version = "0.3.19"
 dependencies = [
  "tracing",
 ]
 
 [[package]]
 name = "liftgate-agy-instances"
-version = "0.3.18"
+version = "0.3.19"
 dependencies = [
+ "liftgate-provider-instances",
  "liftgate-provider-registry",
  "liftgate-types",
  "thiserror",
@@ -914,7 +917,7 @@ dependencies = [
 
 [[package]]
 name = "liftgate-auto-update"
-version = "0.3.18"
+version = "0.3.19"
 dependencies = [
  "liftgate-harness",
  "liftgate-types",
@@ -928,7 +931,7 @@ dependencies = [
 
 [[package]]
 name = "liftgate-auto-update-tui"
-version = "0.3.18"
+version = "0.3.19"
 dependencies = [
  "crossterm",
  "liftgate-auto-update",
@@ -940,7 +943,7 @@ dependencies = [
 
 [[package]]
 name = "liftgate-cli-args"
-version = "0.3.18"
+version = "0.3.19"
 dependencies = [
  "clap",
  "clap_complete",
@@ -951,15 +954,15 @@ dependencies = [
 
 [[package]]
 name = "liftgate-codemode-js"
-version = "0.3.18"
+version = "0.3.19"
 
 [[package]]
 name = "liftgate-config-defaults"
-version = "0.3.18"
+version = "0.3.19"
 
 [[package]]
 name = "liftgate-context-capture"
-version = "0.3.18"
+version = "0.3.19"
 dependencies = [
  "liftgate-types",
  "serde",
@@ -971,7 +974,7 @@ dependencies = [
 
 [[package]]
 name = "liftgate-core"
-version = "0.3.18"
+version = "0.3.19"
 dependencies = [
  "dunce",
  "flate2",
@@ -983,6 +986,7 @@ dependencies = [
  "liftgate-executable-path",
  "liftgate-harness",
  "liftgate-launcher-history",
+ "liftgate-provider-instances",
  "liftgate-proxy-env",
  "liftgate-server",
  "liftgate-transfer-progress",
@@ -1001,7 +1005,7 @@ dependencies = [
 
 [[package]]
 name = "liftgate-desktop-catalog"
-version = "0.3.18"
+version = "0.3.19"
 dependencies = [
  "base64",
  "liftgate-types",
@@ -1010,18 +1014,18 @@ dependencies = [
 
 [[package]]
 name = "liftgate-display-format"
-version = "0.3.18"
+version = "0.3.19"
 
 [[package]]
 name = "liftgate-executable-path"
-version = "0.3.18"
+version = "0.3.19"
 dependencies = [
  "dunce",
 ]
 
 [[package]]
 name = "liftgate-grounding-redirect"
-version = "0.3.18"
+version = "0.3.19"
 dependencies = [
  "liftgate-http-transport",
  "liftgate-types",
@@ -1033,7 +1037,7 @@ dependencies = [
 
 [[package]]
 name = "liftgate-harness"
-version = "0.3.18"
+version = "0.3.19"
 dependencies = [
  "liftgate-executable-path",
  "liftgate-proxy-env",
@@ -1047,7 +1051,7 @@ dependencies = [
 
 [[package]]
 name = "liftgate-http-transport"
-version = "0.3.18"
+version = "0.3.19"
 dependencies = [
  "bytes",
  "liftgate-process-group",
@@ -1062,7 +1066,7 @@ dependencies = [
 
 [[package]]
 name = "liftgate-launcher-history"
-version = "0.3.18"
+version = "0.3.19"
 dependencies = [
  "serde",
  "serde_json",
@@ -1071,14 +1075,14 @@ dependencies = [
 
 [[package]]
 name = "liftgate-media-retention"
-version = "0.3.18"
+version = "0.3.19"
 dependencies = [
  "liftgate-types",
 ]
 
 [[package]]
 name = "liftgate-process-group"
-version = "0.3.18"
+version = "0.3.19"
 dependencies = [
  "libc",
  "thiserror",
@@ -1088,14 +1092,14 @@ dependencies = [
 
 [[package]]
 name = "liftgate-prompt-compact"
-version = "0.3.18"
+version = "0.3.19"
 dependencies = [
  "liftgate-ts-sdk-compact",
 ]
 
 [[package]]
 name = "liftgate-provider-http"
-version = "0.3.18"
+version = "0.3.19"
 dependencies = [
  "bytes",
  "liftgate-http-transport",
@@ -1106,8 +1110,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "liftgate-provider-instances"
+version = "0.3.19"
+dependencies = [
+ "liftgate-types",
+]
+
+[[package]]
 name = "liftgate-provider-quota"
-version = "0.3.18"
+version = "0.3.19"
 dependencies = [
  "liftgate-provider-stateful",
  "liftgate-types",
@@ -1121,8 +1132,9 @@ dependencies = [
 
 [[package]]
 name = "liftgate-provider-registry"
-version = "0.3.18"
+version = "0.3.19"
 dependencies = [
+ "liftgate-provider-instances",
  "liftgate-route-orchestrator",
  "liftgate-types",
  "serde",
@@ -1133,7 +1145,7 @@ dependencies = [
 
 [[package]]
 name = "liftgate-provider-stateful"
-version = "0.3.18"
+version = "0.3.19"
 dependencies = [
  "bytes",
  "liftgate-process-group",
@@ -1148,19 +1160,28 @@ dependencies = [
 
 [[package]]
 name = "liftgate-proxy-env"
-version = "0.3.18"
+version = "0.3.19"
 
 [[package]]
 name = "liftgate-route-orchestrator"
-version = "0.3.18"
+version = "0.3.19"
 dependencies = [
  "liftgate-types",
  "thiserror",
 ]
 
 [[package]]
+name = "liftgate-scheduler"
+version = "0.3.19"
+dependencies = [
+ "indexmap",
+ "liftgate-timing-wheel",
+ "serde",
+]
+
+[[package]]
 name = "liftgate-server"
-version = "0.3.18"
+version = "0.3.19"
 dependencies = [
  "axum",
  "bytes",
@@ -1175,10 +1196,13 @@ dependencies = [
  "liftgate-launcher-history",
  "liftgate-media-retention",
  "liftgate-provider-http",
+ "liftgate-provider-instances",
  "liftgate-provider-quota",
  "liftgate-provider-registry",
  "liftgate-provider-stateful",
  "liftgate-proxy-env",
+ "liftgate-scheduler",
+ "liftgate-task-runner",
  "liftgate-tool-failures",
  "liftgate-tool-virtualizer",
  "liftgate-types",
@@ -1198,11 +1222,23 @@ dependencies = [
 
 [[package]]
 name = "liftgate-session-aliases"
-version = "0.3.18"
+version = "0.3.19"
+
+[[package]]
+name = "liftgate-task-runner"
+version = "0.3.19"
+dependencies = [
+ "liftgate-scheduler",
+ "tokio",
+]
+
+[[package]]
+name = "liftgate-timing-wheel"
+version = "0.3.19"
 
 [[package]]
 name = "liftgate-tool-failures"
-version = "0.3.18"
+version = "0.3.19"
 dependencies = [
  "liftgate-types",
  "serde",
@@ -1213,7 +1249,7 @@ dependencies = [
 
 [[package]]
 name = "liftgate-tool-parser"
-version = "0.3.18"
+version = "0.3.19"
 dependencies = [
  "liftgate-codemode-js",
  "liftgate-v4a",
@@ -1223,7 +1259,7 @@ dependencies = [
 
 [[package]]
 name = "liftgate-tool-virtualizer"
-version = "0.3.18"
+version = "0.3.19"
 dependencies = [
  "liftgate-types",
  "serde",
@@ -1232,18 +1268,18 @@ dependencies = [
 
 [[package]]
 name = "liftgate-transfer-progress"
-version = "0.3.18"
+version = "0.3.19"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "liftgate-ts-sdk-compact"
-version = "0.3.18"
+version = "0.3.19"
 
 [[package]]
 name = "liftgate-tui"
-version = "0.3.18"
+version = "0.3.19"
 dependencies = [
  "clap",
  "comfy-table",
@@ -1267,7 +1303,7 @@ dependencies = [
 
 [[package]]
 name = "liftgate-types"
-version = "0.3.18"
+version = "0.3.19"
 dependencies = [
  "liftgate-codemode-js",
  "liftgate-config-defaults",
@@ -1281,7 +1317,7 @@ dependencies = [
 
 [[package]]
 name = "liftgate-usage-ledger"
-version = "0.3.18"
+version = "0.3.19"
 dependencies = [
  "liftgate-types",
  "serde",
@@ -1292,7 +1328,7 @@ dependencies = [
 
 [[package]]
 name = "liftgate-v4a"
-version = "0.3.18"
+version = "0.3.19"
 dependencies = [
  "serde_json",
  "thiserror",

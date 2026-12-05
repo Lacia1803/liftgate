@@ -230,6 +230,7 @@ pub async fn execute_normalized_turn<B: AcpBackend>(
         telemetry,
         cfg,
         "agy".to_owned(),
+        liftgate_types::provider::ProviderRouteSource::Default,
         liftgate_types::provider::OptimizationPolicy::optimized(),
         protocol,
         req,

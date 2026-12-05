@@ -95,6 +95,7 @@ pub use liftgate_provider_registry::{
 ///
 /// Dereferences to [`ProviderRegistry`] so control-plane calls read the same either way.
 pub struct ProviderRuntimeRegistry {
+    pub(crate) scheduler: std::sync::OnceLock<crate::scheduler::Service>,
     core: ProviderRegistry,
     stateful_pool: StatefulSessionPool,
     quota_cache: liftgate_provider_quota::QuotaCache,
@@ -219,6 +220,7 @@ impl ProviderRuntimeRegistry {
     pub fn from_registry(core: ProviderRegistry) -> Self {
         Self {
             core,
+            scheduler: Default::default(),
             stateful_pool: StatefulSessionPool::default(),
             quota_cache: liftgate_provider_quota::QuotaCache::default(),
             grounding_redirects: Arc::new(

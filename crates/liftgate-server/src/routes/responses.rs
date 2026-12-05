@@ -120,6 +120,7 @@ pub(super) fn record_unroutable_turn(
         protocol,
         Some(provider_id),
         None,
+        None,
         &req,
         liftgate_types::error::format_error_chain(err),
     );

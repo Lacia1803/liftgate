@@ -3,6 +3,7 @@ import { useCallback, useEffect, useState } from "react";
 export const VIEW_IDS = [
   "overview",
   "usage",
+  "scheduler",
   "tools",
   "catalog",
   "context",

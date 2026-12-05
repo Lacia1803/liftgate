@@ -1,4 +1,5 @@
 use super::*;
+use liftgate_types::provider::ProviderRouteSource;
 
 impl ActiveTaskGuard {
     #[must_use]
@@ -23,12 +24,23 @@ impl ActiveTaskGuard {
         }
     }
 
-    /// Tags this turn with its resolved upstream provider ID and optimization mode.
-    pub fn set_provider_and_optimization(&self, provider_id: &str, opt_mode: OptimizationMode) {
-        self.set_provider(provider_id, Some(opt_mode));
+    /// Tags this turn with its resolved upstream provider, the rule that chose it and the
+    /// optimization mode.
+    pub fn set_provider_and_optimization(
+        &self,
+        provider_id: &str,
+        route: ProviderRouteSource,
+        opt_mode: OptimizationMode,
+    ) {
+        self.set_provider(provider_id, Some(route), Some(opt_mode));
     }
 
-    pub(super) fn set_provider(&self, provider_id: &str, opt_mode: Option<OptimizationMode>) {
+    pub(super) fn set_provider(
+        &self,
+        provider_id: &str,
+        route: Option<ProviderRouteSource>,
+        opt_mode: Option<OptimizationMode>,
+    ) {
         {
             let mut ctx = self.lock_tool_ctx();
             provider_id.clone_into(&mut ctx.provider_id);
@@ -37,6 +49,7 @@ impl ActiveTaskGuard {
             let mut guard = self.hub.lock_inner();
             if let Some(task) = guard.active_tasks.get_mut(&self.task_id) {
                 provider_id.clone_into(&mut task.provider_id);
+                task.route = route;
                 task.optimization_mode = opt_mode;
             }
         }

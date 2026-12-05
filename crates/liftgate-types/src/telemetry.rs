@@ -8,7 +8,7 @@ use crate::config::AutoUpdateTarget;
 use crate::pricing::UsageSummary;
 use crate::provider::{
     OptimizationMode, OptimizationPolicy, ProviderDriverKind, ProviderFamily, ProviderId,
-    ToolWireMode, UpstreamWireProtocol,
+    ProviderRouteSource, ToolWireMode, UpstreamWireProtocol,
 };
 
 fn default_provider_id_string() -> String {
@@ -216,6 +216,9 @@ pub struct TaskSnapshot {
     pub task_id: String,
     #[serde(default = "default_provider_id_string")]
     pub provider_id: String,
+    /// Which routing rule chose `provider_id`; absent for turns that failed before routing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route: Option<ProviderRouteSource>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub optimization_mode: Option<OptimizationMode>,
     pub protocol: TaskProtocol,

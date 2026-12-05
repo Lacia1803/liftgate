@@ -122,6 +122,7 @@ const zh = {
   quota: {
     title: "套餐额度",
     source: "订阅账户的剩余额度，经各 Provider 的官方 CLI 读取",
+    background: "关闭页面后仍会更新，可在后台调度中调整周期。",
     refresh: "重新读取额度",
     updated: (ago: string) => `${ago}更新`,
     justNow: "刚刚",
@@ -293,6 +294,7 @@ const en: UsageMessages = {
   quota: {
     title: "Plan quota",
     source: "What is left on each subscription, read through the provider's official CLI",
+    background: "Updates continue with the page closed. Adjust the interval in Scheduler.",
     refresh: "Read quota again",
     updated: (ago) => `Updated ${ago}`,
     justNow: "just now",

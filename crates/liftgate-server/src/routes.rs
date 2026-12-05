@@ -332,6 +332,10 @@ pub fn build_router<B: AcpBackend>(state: AppState<B>) -> Router {
         .route(LAUNCHERS_PATH, get(handle_get_launchers::<B>))
         .route(QUOTA_PATH, get(handle_get_quota::<B>))
         .route(
+            SCHEDULER_PATH,
+            get(handle_scheduler::<B>).post(handle_scheduler::<B>),
+        )
+        .route(
             "/api/telemetry/usage/series",
             get(handle_get_usage_series::<B>),
         )
@@ -356,6 +360,14 @@ pub fn build_router<B: AcpBackend>(state: AppState<B>) -> Router {
         .route(
             "/api/telemetry/provider-templates",
             get(handle_get_provider_templates::<B>),
+        )
+        .route(
+            "/api/telemetry/providers/instances",
+            post(handle_add_driver_instance::<B>),
+        )
+        .route(
+            "/api/telemetry/providers/login",
+            post(handle_native_login::<B>),
         )
         .route(
             "/api/telemetry/providers/upsert",
@@ -512,6 +524,9 @@ use inspection::*;
 mod dashboard;
 use dashboard::*;
 
+mod instances;
+pub use instances::DashboardLogin;
+use instances::{handle_add_driver_instance, handle_native_login};
 mod providers;
 use providers::*;
 

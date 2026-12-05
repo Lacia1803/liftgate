@@ -179,7 +179,7 @@ export function SessionsView({ navigate }: ViewProps): React.JSX.Element {
       {fleetAutoUpdate && fleetAutoUpdate.targets.length > 0 && (
         <Card
           title={t.fleetAutoUpdate}
-          sub={t.fleetAutoUpdateSub(fleetAutoUpdate.interval_mins, fleetAutoUpdate.idle_ready)}
+          sub={t.fleetAutoUpdateSub(fleetAutoUpdate.idle_ready)}
         >
           <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
             {fleetAutoUpdate.targets.map((item) => (

@@ -5,6 +5,7 @@ import context from "./context";
 import infra from "./infra";
 import overview from "./overview";
 import providers from "./providers";
+import scheduler from "./scheduler";
 import shell from "./shell";
 import tools from "./tools";
 import usage from "./usage";
@@ -21,6 +22,7 @@ const zh = {
   cache: cache.zh,
   infra: infra.zh,
   providers: providers.zh,
+  scheduler: scheduler.zh,
 };
 
 export type Messages = typeof zh;
@@ -36,6 +38,7 @@ const en: Messages = {
   cache: cache.en,
   infra: infra.en,
   providers: providers.en,
+  scheduler: scheduler.en,
 };
 
 export const catalogs: Record<"zh" | "en", Messages> = { zh, en };

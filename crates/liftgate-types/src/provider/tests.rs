@@ -419,34 +419,6 @@ fn effective_models_places_configured_default_model_first() {
 }
 
 #[test]
-fn next_default_instance_id_generates_sequential_slugs_for_all_drivers() {
-    for driver in ProviderDriverKind::ALL {
-        let base = driver.default_instance_id_prefix();
-        assert_eq!(
-            driver.next_default_instance_id(std::iter::empty()).as_str(),
-            base
-        );
-
-        let upper_base = base.to_ascii_uppercase();
-        assert_eq!(
-            driver
-                .next_default_instance_id([upper_base.as_str()])
-                .as_str(),
-            format!("{base}-2")
-        );
-
-        let taken_two = format!("{base}-2");
-        let taken_four = format!("{base}-4");
-        assert_eq!(
-            driver
-                .next_default_instance_id([base, taken_two.as_str(), taken_four.as_str()])
-                .as_str(),
-            format!("{base}-3")
-        );
-    }
-}
-
-#[test]
 fn default_instance_display_name_formats_base_numbered_and_custom_ids() {
     let driver = ProviderDriverKind::CodexAppServer;
     let base_id = ProviderId::codex_app_server();

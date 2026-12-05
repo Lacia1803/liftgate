@@ -20,7 +20,7 @@ fn build_agy_login_target_from_profile(
 ) -> Result<AgyProviderLoginTarget, CliError> {
     let data_dir = reg.resolved_data_dir(profile);
     if let Some(ref dir) = data_dir {
-        liftgate_server::agy_instances::ensure_instance_dir(dir).map_err(|source| {
+        liftgate_provider_instances::ensure_instance_dir(dir).map_err(|source| {
             CliError::StateIo {
                 path: dir.clone(),
                 source,
@@ -28,7 +28,7 @@ fn build_agy_login_target_from_profile(
         })?;
     }
     let extra_args =
-        liftgate_server::agy_instances::build_agy_extra_args(profile, data_dir.as_deref());
+        liftgate_provider_instances::build_agy_extra_args(profile, data_dir.as_deref());
     let proxy = match explicit_cli_proxy {
         Some(cli_override) => cli_override,
         None => reg.effective_proxy_for(profile),

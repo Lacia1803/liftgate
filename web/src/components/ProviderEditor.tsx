@@ -26,7 +26,6 @@ import type {
 
 export type EditorTarget =
   | { kind: "new"; initialDriver?: ProviderDriverKind }
-  | { kind: "duplicate"; sourceId: string }
   | { kind: "edit"; id: string };
 
 /** Delete (custom provider) or reset (built-in) offered in the editor footer. */
@@ -210,7 +209,7 @@ export function ProviderEditor({
   const [resolvedDataDir, setResolvedDataDir] = useState<string | null>(null);
   const [idTouched, setIdTouched] = useState(false);
   const [nameTouched, setNameTouched] = useState(false);
-  const isNew = target?.kind === "new" || target?.kind === "duplicate";
+  const isNew = target?.kind === "new";
 
   useEffect(() => {
     if (!target) return;
@@ -235,27 +234,6 @@ export function ProviderEditor({
           setCatalog(detail.catalog);
           setLimitDefaults(defaults);
           setLimitDrafts(limitDraftsFrom(detail.catalog, defaults));
-        } else if (target.kind === "duplicate") {
-          const [detail, { templates: list }] = await Promise.all([
-            client.providerDetail(target.sourceId),
-            client.providerTemplates(),
-          ]);
-          if (cancelled) return;
-          setTemplates(list);
-          const tpl = list.find((x) => x.driver === detail.profile.driver);
-          setBase(detail.profile);
-          setDraft({
-            ...toDraft(detail.profile, true),
-            id: tpl?.suggested_id ?? "",
-            displayName: tpl?.suggested_display_name ?? "",
-            dataDir: "",
-            apiKey: "",
-            clearKey: false,
-          });
-          setHasStoredKey(false);
-          setCatalog([]);
-          setLimitDefaults(new Map());
-          setLimitDrafts({});
         } else {
           const { templates: list } = await client.providerTemplates();
           if (cancelled) return;
@@ -352,12 +330,7 @@ export function ProviderEditor({
   const isHttp = draft ? HTTP_DRIVERS.has(draft.driver) : true;
   const activeTemplate = draft ? templates.find((x) => x.driver === draft.driver) : undefined;
   const modelListId = "lg-provider-models";
-  const modalTitle =
-    target?.kind === "duplicate"
-      ? t.titleDuplicate(target.sourceId)
-      : isNew
-        ? t.titleNew
-        : t.titleEdit(target?.kind === "edit" ? target.id : "");
+  const modalTitle = isNew ? t.titleNew : t.titleEdit(target?.kind === "edit" ? target.id : "");
 
   return (
     <Modal

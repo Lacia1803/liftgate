@@ -44,8 +44,12 @@ pub(super) async fn handle_set_active_provider<B: AcpBackend>(
     let Ok(id) = liftgate_types::provider::ProviderId::try_new(&payload.provider_id) else {
         return invalid_provider_id_response();
     };
-    if let Err(err) = state.telemetry.provider_registry().set_active_provider(&id) {
-        return registry_error_response(err);
+    let chosen = id.clone();
+    let registry = state.telemetry.provider_registry();
+    if let Err(response) =
+        write_off_workers(registry, move |r| r.set_active_provider(&chosen)).await
+    {
+        return response;
     }
     state.telemetry.notify_change();
     Json(json!({ "ok": true, "active_provider": id.as_str() })).into_response()
@@ -77,12 +81,12 @@ pub(super) async fn handle_set_optimization_policy<B: AcpBackend>(
             .into_response();
     };
     let mode = next_policy.mode();
-    if let Err(err) = state
-        .telemetry
-        .provider_registry()
-        .set_optimization_policy(next_policy.clone())
+    let policy = next_policy.clone();
+    let registry = state.telemetry.provider_registry();
+    if let Err(response) =
+        write_off_workers(registry, move |r| r.set_optimization_policy(policy)).await
     {
-        return registry_error_response(err);
+        return response;
     }
     state.telemetry.notify_change();
     Json(json!({
@@ -276,32 +280,39 @@ pub(super) async fn handle_get_provider_templates<B: AcpBackend>(
         return err.into_openai_response();
     }
     let registry = state.telemetry.provider_registry();
-    let templates: Vec<_> = liftgate_types::provider::ProviderDriverKind::ALL
-        .iter()
-        .map(|driver| {
-            let suggested_id = registry.next_default_instance_id(*driver);
-            let suggested_display_name = driver.default_instance_display_name(&suggested_id);
-            let default_data_dir = registry
-                .default_instance_data_dir(*driver, &suggested_id)
-                .map(|p| p.display().to_string());
-            let mut profile = liftgate_types::provider::ProviderProfileConfig::builtin(
-                suggested_id.clone(),
-                *driver,
-            );
-            profile.display_name = suggested_display_name.clone();
-            json!({
-                "driver": driver,
-                "display_name": driver.display_name(),
-                "family": driver.family(),
-                "suggested_id": suggested_id.as_str(),
-                "suggested_display_name": suggested_display_name,
-                "default_data_dir": default_data_dir,
-                "uses_isolated_state_dir": driver.uses_isolated_state_dir(),
-                "profile": profile,
+    match tokio::task::spawn_blocking(move || {
+        liftgate_types::provider::ProviderDriverKind::ALL
+            .iter()
+            .map(|driver| {
+                let suggested_id = registry.fresh_instance_id(*driver)?;
+                let suggested_display_name = driver.default_instance_display_name(&suggested_id);
+                let default_data_dir = registry
+                    .default_instance_data_dir(*driver, &suggested_id)
+                    .map(|p| p.display().to_string());
+                let mut profile = liftgate_types::provider::ProviderProfileConfig::builtin(
+                    suggested_id.clone(),
+                    *driver,
+                );
+                profile.display_name = suggested_display_name.clone();
+                Ok(json!({
+                    "driver": driver,
+                    "display_name": driver.display_name(),
+                    "family": driver.family(),
+                    "suggested_id": suggested_id.as_str(),
+                    "suggested_display_name": suggested_display_name,
+                    "default_data_dir": default_data_dir,
+                    "uses_isolated_state_dir": driver.uses_isolated_state_dir(),
+                    "profile": profile,
+                }))
             })
-        })
-        .collect();
-    Json(json!({ "templates": templates })).into_response()
+            .collect::<Result<Vec<_>, liftgate_provider_registry::ProviderRegistryError>>()
+    })
+    .await
+    {
+        Ok(Ok(templates)) => Json(json!({ "templates": templates })).into_response(),
+        Ok(Err(err)) => registry_error_response(err),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
 }
 
 pub(super) async fn handle_get_provider_detail<B: AcpBackend>(
@@ -354,15 +365,26 @@ pub(super) async fn handle_upsert_provider<B: AcpBackend>(
     let prev_agy_rev = (id == liftgate_types::provider::ProviderId::agy())
         .then(|| builtin_agy_revision(&registry))
         .flatten();
-    if payload.create && registry.profile(&id).is_some() {
-        return (
-            StatusCode::CONFLICT,
-            Json(json!({ "error": { "type": "invalid_request_error", "code": "provider_exists", "message": format!("provider `{id}` already exists") } })),
-        )
-            .into_response();
-    }
-    if let Err(err) = registry.upsert_provider(payload.profile, payload.api_key) {
-        return registry_error_response(err);
+    let writer = registry.clone();
+    let written = tokio::task::spawn_blocking(move || {
+        if payload.create {
+            writer.create_provider(payload.profile, payload.api_key)
+        } else {
+            writer
+                .upsert_provider(payload.profile, payload.api_key)
+                .map(|()| true)
+        }
+    })
+    .await;
+    match written {
+        Ok(Ok(true)) => {}
+        Ok(Ok(false)) => {
+            let message = format!("provider ID `{id}` is already in use or has retained state");
+            let error = json!({ "type": "invalid_request_error", "code": "provider_exists", "message": message });
+            return (StatusCode::CONFLICT, Json(json!({ "error": error }))).into_response();
+        }
+        Ok(Err(err)) => return registry_error_response(err),
+        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
     let profiles = registry.profiles_with_effective_proxy();
     evict_stale_provider_runtimes(&state, &registry, &profiles);
@@ -397,7 +419,12 @@ pub(super) async fn handle_remove_provider<B: AcpBackend>(
         return invalid_provider_id_response();
     };
     let registry = state.telemetry.provider_registry();
-    match registry.remove_provider(&id) {
+    let target = id.clone();
+    match write_off_workers(std::sync::Arc::clone(&registry), move |r| {
+        r.remove_provider(&target)
+    })
+    .await
+    {
         Ok(removed) => {
             registry.set_discovered_models(&id, Vec::new());
             let profiles = registry.profiles_with_effective_proxy();
@@ -423,7 +450,7 @@ pub(super) async fn handle_remove_provider<B: AcpBackend>(
             }))
             .into_response()
         }
-        Err(err) => registry_error_response(err),
+        Err(response) => response,
     }
 }
 
@@ -442,17 +469,15 @@ pub(super) async fn handle_set_provider_enabled<B: AcpBackend>(
     let Ok(id) = liftgate_types::provider::ProviderId::try_new(&payload.provider_id) else {
         return invalid_provider_id_response();
     };
-    match state
-        .telemetry
-        .provider_registry()
-        .set_provider_enabled(&id, payload.enabled)
-    {
+    let (target, enabled) = (id.clone(), payload.enabled);
+    let registry = state.telemetry.provider_registry();
+    match write_off_workers(registry, move |r| r.set_provider_enabled(&target, enabled)).await {
         Ok(()) => {
             state.telemetry.notify_change();
             Json(json!({ "ok": true, "provider_id": id.as_str(), "enabled": payload.enabled }))
                 .into_response()
         }
-        Err(err) => registry_error_response(err),
+        Err(response) => response,
     }
 }
 
@@ -462,6 +487,28 @@ pub(super) fn invalid_provider_id_response() -> Response {
         Json(json!({ "error": { "type": "invalid_request_error", "code": "invalid_provider_id", "message": "invalid provider_id" } })),
     )
         .into_response()
+}
+
+/// Runs a registry write on the blocking pool: it re-reads and fsyncs the state files.
+#[expect(
+    clippy::result_large_err,
+    reason = "the error is the finished HTTP response, returned unchanged"
+)]
+async fn write_off_workers<R, T>(
+    registry: std::sync::Arc<R>,
+    write: impl FnOnce(&R) -> Result<T, liftgate_provider_registry::ProviderRegistryError>
+    + Send
+    + 'static,
+) -> Result<T, Response>
+where
+    R: Send + Sync + 'static,
+    T: Send + 'static,
+{
+    match tokio::task::spawn_blocking(move || write(&registry)).await {
+        Ok(Ok(value)) => Ok(value),
+        Ok(Err(err)) => Err(registry_error_response(err)),
+        Err(_) => Err(StatusCode::INTERNAL_SERVER_ERROR.into_response()),
+    }
 }
 
 /// Maps a registry failure to a stable JSON error envelope; the cause chain goes to the log.

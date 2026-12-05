@@ -260,7 +260,8 @@ impl From<ProviderRegistryError> for GatewayError {
             ProviderRegistryError::PreviousResponseNotFound { response_id } => {
                 Self::PreviousResponseNotFound { response_id }
             }
-            source @ (ProviderRegistryError::CorruptStateFile { .. }
+            source @ (ProviderRegistryError::InstanceLimit
+            | ProviderRegistryError::CorruptStateFile { .. }
             | ProviderRegistryError::ReadStateFile { .. }
             | ProviderRegistryError::Persist(_)) => Self::ProviderState { source },
         }

@@ -1,0 +1,21 @@
+[package]
+name = "liftgate-scheduler"
+description = "Recurring timing wheel and bounded execution history"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = []
+bench-alloc = []
+
+[dependencies]
+indexmap.workspace = true
+serde.workspace = true
+liftgate-timing-wheel.workspace = true
+
+[[bench]]
+name = "wheel"
+harness = false

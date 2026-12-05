@@ -1092,7 +1092,7 @@ export function UsageView({ arg, navigate }: ViewProps): React.JSX.Element {
   const { m } = useI18n();
   const t = m.usage;
   const tabsId = useId();
-  const quota = useQuota();
+  const quota = useQuota(undefined, arg === QUOTA_ARG);
   // The period the usage page shows, kept while the quota page is open.
   const [period, setPeriod] = useState(arg === QUOTA_ARG ? null : arg);
   if (arg !== QUOTA_ARG && arg !== period) setPeriod(arg);

@@ -275,6 +275,7 @@ async fn dispatch_single_turn_attempt<B: AcpBackend>(
                 telemetry,
                 cfg,
                 resolved.profile.id.as_str().to_owned(),
+                resolved.route,
                 resolved.optimization,
                 protocol,
                 req,
@@ -601,7 +602,7 @@ pub async fn execute_provider_aware_turn_with_affinity<B: AcpBackend>(
         if let Some(route_id) = current_resolved.route_id.clone()
             && tried_providers.len().saturating_add(1) < MAX_ROUTE_FAILOVER_ATTEMPTS
             && let Some(reason) = classify_fallback_condition(&err)
-            && let Ok(next_resolved) = telemetry.provider_registry().resolve_route_fallback(
+            && let Ok(mut next_resolved) = telemetry.provider_registry().resolve_route_fallback(
                 &route_id,
                 &current_resolved.profile.id,
                 current_resolved.pinned_model.as_ref(),
@@ -610,6 +611,7 @@ pub async fn execute_provider_aware_turn_with_affinity<B: AcpBackend>(
                 None,
             )
         {
+            next_resolved.route = current_resolved.route;
             telemetry
                 .provider_registry()
                 .record_route_fallback_event(RouteFallbackEvent {

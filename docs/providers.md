@@ -23,8 +23,21 @@ lg provider show anthropic       # capabilities, models, base URLs for SDKs
 The dashboard's **Providers** view (`#/providers`) manages everything
 interactively: add, edit, enable/disable, delete or reset providers, store keys
 (write-only), pick models from each endpoint's live catalog, test, and change
-the default or the optimization policy. `lg top` shows the default provider and
-optimization mode in its header.
+the default or the optimization policy. Each row shows an instance's endpoint,
+the clients that used it recently and its live requests; click it for sign-in,
+connection details and quota. The **Routing** view (`#/routing`) shows which
+instance each recent request reached and which rule chose it. `lg top` shows
+the default provider and optimization mode in its header.
+
+## Add a second Antigravity login
+
+![The Providers page with the new agy-2 instance open (demo data).](assets/provider-instance-flow.png)
+
+1. Open **Providers**, choose **Add provider**, then **Antigravity**. The gateway assigns an ID such as `agy-2` and opens its panel. The default provider stays unchanged.
+2. On a same-origin loopback dashboard, choose **Open login terminal** and complete Google's sign-in in the official CLI. On a remote or headless gateway, run the displayed `lg provider login agy-2` on the gateway host. Profiles with a custom command, arguments, proxy or state path also use the CLI.
+3. Click **Test** to inspect backend connectivity. The CLI owns the login. The gateway does not inspect tokens or identify the Google account from a connectivity check.
+4. Route a client with `lg cx -P agy-2`, or select **Make default** for new unpinned requests. Reopen the panel directly at `#/providers/agy-2`. While the instance answers requests, its row shows **Answering** with a count.
+5. **Read quota** queries just this instance. The official AGY print-mode quota command currently has no isolated profile selector. An isolated AGY instance therefore reports unsupported. Its panel never substitutes the default account's quota.
 
 ## Built-in providers
 
@@ -54,6 +67,13 @@ Every request resolves its provider in this order; the first match wins:
    `previous_response_id`, or the first exchange for clients that send none) in
    `~/.liftgate/session-affinity.json` for 7 days.
 3. **Default.** The active provider (`lg provider use <id>`).
+
+The dashboard's **Routing** view draws this live: each client, the gateway and
+every instance, wired the way recent requests went, with the rule that chose
+each request. Task telemetry reports that rule as `route`: `path`, `header`,
+`session_pin` or `default`.
+
+![The Routing view: clients, the gateway and instances, wired by recent requests (demo data).](assets/provider-routing.png)
 
 A `<spec>` is `<provider>`, `<provider>@<mode>` or `@<mode>`, where mode is
 `optimized` or `passthrough`. `@passthrough` keeps the provider rule above and
@@ -158,9 +178,49 @@ allowance that is left in each window (5-hour, weekly, billing period), when it 
 credits. The gateway reads it through each CLI's own official interface and
 login: `agy -p /usage --output-format json` (answered locally, no model turn),
 `codex app-server` `account/rateLimits/read`, and `grok agent stdio`
-`_x.ai/billing`. Answers are cached for a minute; API-key logins have no plan
+`_x.ai/billing`. On-demand answers are cached for a minute. API-key logins have no plan
 quota and are not shown. The data is also available from
 `GET /api/telemetry/quota` (see the [API reference](api.md)).
+
+### Background reads and the Scheduler
+
+The gateway keeps eligible quotas warm on its own, even with every dashboard
+closed: it reads each one at startup (or when the profile is added) and then
+every 300 seconds plus a random 0–30 seconds, failures included. Only profiles
+that run the CLI's own command with default arguments and state directory
+qualify; the rest are read on demand. Visible quota panels check the shared
+cache every 30 seconds and when the tab becomes visible, which never starts a
+CLI; manual refresh still reads at once, and on-demand profiles are read again
+after a completed turn or a window reset. Set `LIFTGATE_QUOTA_WARMUP=0` before
+starting the gateway to turn background reads off.
+
+Open **Scheduler** to see each job's next run, last outcome and the latest 128
+events. Quota warming, idle-session cleanup and auto-update share this wheel.
+
+- **Jobs.** Click a job to see its schedule and last result and to change
+  its period, random delay or whether it runs, for that job alone or for its
+  whole group (an override follows the job ID across restarts). Pausing stops
+  future runs and lets a running one finish. The gear on the wheel sets the
+  tick, the first level's slots and how many jobs run at once. Settings persist
+  in `scheduler.json`; quota answers and events stay in memory.
+- **Auto-update.** Inherits the fleet interval (normally 30 minutes) plus up to
+  30 seconds. An override may set 300–86400 seconds, the random delay and
+  whether it runs; resetting it restores inheritance, and no wheel setting
+  enables a disabled target. The first idle check waits 45 seconds and a busy
+  retry 60, each plus a random delay. Active requests, sessions, clients and the
+  quiet cooldown all defer an upgrade. Countdowns tell first checks, regular
+  checks and busy retries apart; events show why a sweep was deferred and each
+  target's result. Attempts, deferrals and confirmed target upgrades are counted
+  separately since the gateway started, since one sweep may upgrade several
+  targets or none.
+- **Wheel.** A 3D view draws each level as a strip of slots, L1 (the finest)
+  in front and deeper levels behind it; slots start at 0 and the accent tile
+  marks each level's current slot. Jobs stand on their slot as columns, one
+  block per job. A selected job shows the slots it has moved through since it
+  was scheduled, from the back strips forward.
+  **Recent activity** lists results; **All** adds the wheel's own moves, and
+  clicking one replays it on the wheel. Moving down only changes buckets; it
+  never runs the job, and neither does a replay.
 
 ## Optimization modes
 

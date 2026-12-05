@@ -1,0 +1,11 @@
+[package]
+name = "liftgate-provider-instances"
+description = "Provider instance identity, isolated state directories and scoped Antigravity launch arguments"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+liftgate-types = { workspace = true }

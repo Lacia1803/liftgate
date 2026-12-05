@@ -555,19 +555,16 @@ pub(super) async fn handle_get_quota<B: AcpBackend>(
     };
     let force =
         query_param(&uri, "refresh").is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
-    let ctx = crate::quota::QuotaContext {
-        agy: state.backend.agy_launch(),
-        cwd: state
-            .config
-            .isolated_session_cwd
-            .clone()
-            .unwrap_or_else(std::env::temp_dir),
-        limits: liftgate_provider_quota::QuotaLimits::default(),
+    let cache_only =
+        query_param(&uri, "cache_only").is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let mode = match (cache_only, force) {
+        (true, _) => crate::quota::QuotaRead::CacheOnly,
+        (false, true) => crate::quota::QuotaRead::Force,
+        (false, false) => crate::quota::QuotaRead::Normal,
     };
-    let report =
-        crate::quota::read_quota_report(state.telemetry.provider_registry(), ctx, only, force)
-            .await;
-    Json(report).into_response()
+    let ctx = crate::quota::QuotaContext::for_gateway(&state);
+    let registry = state.telemetry.provider_registry();
+    Json(crate::quota::read_quota_report(registry, ctx, only, mode).await).into_response()
 }
 
 /// The trimmed value of `key` in the query string, empty included.
@@ -617,6 +614,54 @@ pub(super) fn telemetry_error(status: StatusCode, kind: &'static str, message: S
         .into_response()
 }
 
+pub(super) async fn handle_scheduler<B: AcpBackend>(
+    State(state): State<AppState<B>>,
+    req: Request,
+) -> Response {
+    if let Some(response) =
+        private_dashboard_denial(req.headers(), req.uri(), state.config.api_key.as_deref())
+    {
+        return response;
+    }
+    let registry = state.telemetry.provider_registry();
+    let edit = if req.method() == axum::http::Method::POST {
+        match read_authenticated_json_body::<liftgate_scheduler::Edit, B>(&state, req).await {
+            Ok(edit) => Some(edit),
+            Err(err) => return err.into_openai_response(),
+        }
+    } else {
+        None
+    };
+    tokio::task::spawn_blocking(move || {
+        let Some(service) = registry.scheduler.get() else {
+            let message = "the scheduler has not started".to_owned();
+            return telemetry_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "scheduler_unavailable",
+                message,
+            );
+        };
+        if let Some(edit) = edit
+            && let Err(err) = service.edit(edit)
+        {
+            use crate::scheduler::EditError;
+            let (status, kind) = match &err {
+                EditError::Disabled => (StatusCode::CONFLICT, "scheduler_disabled"),
+                EditError::Rejected | EditError::Essential => {
+                    (StatusCode::BAD_REQUEST, "invalid_scheduler_edit")
+                }
+                EditError::Persist(cause) => {
+                    tracing::error!(error = ?cause, "cannot save scheduler.json");
+                    (StatusCode::INTERNAL_SERVER_ERROR, "scheduler_save_failed")
+                }
+            };
+            return telemetry_error(status, kind, err.to_string());
+        }
+        Json(service.snapshot()).into_response()
+    })
+    .await
+    .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
 #[cfg(test)]
 mod launcher_tests {
     use super::*;

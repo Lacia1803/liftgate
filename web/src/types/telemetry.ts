@@ -247,6 +247,8 @@ export interface AcpUsage {
 export interface TaskSnapshot {
   task_id: string;
   provider_id?: string;
+  /** Which routing rule chose `provider_id`; absent before routing and on older gateways. */
+  route?: "path" | "header" | "session_pin" | "default" | "unknown";
   optimization_mode?: OptimizationMode | null;
   protocol: TaskProtocol;
   stream: boolean;
@@ -1160,6 +1162,8 @@ export interface ProviderQuota {
   /** When `snapshot` (or, without one, the failure) was read. */
   fetched_at_unix_ms: number;
   cached: boolean;
+  /** Present when the gateway supports cache-only polls; `true` while it refreshes this instance in the background. */
+  background_refresh?: boolean;
   /** With `error` too: the newest read failed for a passing reason and this is the last good answer. */
   snapshot?: QuotaSnapshot | null;
   error?: { kind: QuotaFailureKind; message: string } | null;

@@ -1,4 +1,4 @@
-//! Per-instance `agy acp` backend coordinator and isolated state directory helpers.
+//! Per-instance `agy acp` backend coordinator.
 //!
 //! Owns factory dispatch, revisioned backend caching, cancel-safe pending-spawn invalidation
 //! fencing, and graceful shutdown handoff so `liftgate-server` does not absorb another coordinator
@@ -14,6 +14,9 @@ use liftgate_provider_registry::launch_revision;
 use liftgate_types::config::ProxyUrl;
 use liftgate_types::provider::{ProviderId, ProviderProfileConfig};
 use thiserror::Error;
+
+// Retain the existing public API for downstream callers.
+pub use liftgate_provider_instances::{build_agy_extra_args, ensure_instance_dir};
 
 /// Minimal lifecycle contract for an `agy acp` backend managed by [`AgyBackendPool`].
 pub trait ManagedAgyBackend: Send + Sync + 'static {
@@ -365,43 +368,6 @@ impl<B: ManagedAgyBackend, E> AgyBackendPool<B, E> {
     }
 }
 
-/// Ensures `dir` exists (and sets `0700` permissions on Unix).
-pub fn ensure_instance_dir(dir: &Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(dir)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
-    }
-    Ok(())
-}
-
-/// Builds `agy acp` extra CLI arguments, prepending `--gemini-dir <dir>` when `data_dir` is set
-/// and not already present in `profile.command_args`.
-#[must_use]
-pub fn build_agy_extra_args(
-    profile: &ProviderProfileConfig,
-    data_dir: Option<&Path>,
-) -> Vec<String> {
-    let mut args = profile.command_args.clone();
-    let has_gemini_dir = args.iter().any(|arg| {
-        arg == "--gemini-dir"
-            || arg == "--gemini_dir"
-            || arg.starts_with("--gemini-dir=")
-            || arg.starts_with("--gemini_dir=")
-    });
-    if let Some(dir) = data_dir
-        && !has_gemini_dir
-    {
-        let mut prefixed = Vec::with_capacity(args.len() + 2);
-        prefixed.push("--gemini-dir".to_owned());
-        prefixed.push(dir.to_string_lossy().into_owned());
-        prefixed.extend(args);
-        args = prefixed;
-    }
-    args
-}
-
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
@@ -716,29 +682,5 @@ mod tests {
 
         wait_for_shutdown(&shutdowns, &notify).await;
         assert_eq!(shutdowns.load(Ordering::SeqCst), 1);
-    }
-
-    #[test]
-    fn build_agy_extra_args_preserves_explicit_hyphen_and_underscore_gemini_dir_flags() {
-        let base_dir = Path::new("/tmp/isolated");
-        let mut profile = ProviderProfileConfig::builtin(
-            ProviderId::try_new("agy-2").unwrap(),
-            ProviderDriverKind::AgyAcp,
-        );
-
-        assert_eq!(
-            build_agy_extra_args(&profile, Some(base_dir)),
-            vec!["--gemini-dir".to_owned(), "/tmp/isolated".to_owned()]
-        );
-
-        for explicit in [
-            vec!["--gemini-dir".to_owned(), "/custom".to_owned()],
-            vec!["--gemini_dir".to_owned(), "/custom".to_owned()],
-            vec!["--gemini-dir=/custom".to_owned()],
-            vec!["--gemini_dir=/custom".to_owned()],
-        ] {
-            profile.command_args = explicit.clone();
-            assert_eq!(build_agy_extra_args(&profile, Some(base_dir)), explicit);
-        }
     }
 }

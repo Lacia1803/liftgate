@@ -61,7 +61,7 @@ pub(super) fn execute_stateful_dialect_turn(
         req.auxiliary_task,
         &req.messages,
     );
-    task_guard.set_provider_and_optimization(&provider_id_str, opt_mode);
+    task_guard.set_provider_and_optimization(&provider_id_str, resolved.route, opt_mode);
     let sess_label = format!("stateful:{}:{}", provider_id_str, resolved_model.as_str());
     task_guard.bind_session(&sess_label, false, resolved_model.as_str());
 

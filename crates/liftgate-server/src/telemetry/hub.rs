@@ -214,12 +214,17 @@ impl TelemetryHub {
 
     /// Records a turn rejected before its driver started (unroutable provider, unknown
     /// continuation, missing endpoint or key, unsupported dialect) as a failed task so failure
-    /// capture keeps its request. `opt_mode` is `None` when no provider was resolved.
+    /// capture keeps its request. `route` and `opt_mode` are `None` when no provider was resolved.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "a rejected turn records each routing decision made before it failed"
+    )]
     pub fn record_rejected_turn(
         self: &Arc<Self>,
         task_id: String,
         protocol: TaskProtocol,
         provider_id: Option<&str>,
+        route: Option<liftgate_types::provider::ProviderRouteSource>,
         opt_mode: Option<OptimizationMode>,
         req: &NormalizedTurnRequest,
         error_message: String,
@@ -233,7 +238,7 @@ impl TelemetryHub {
             &req.messages,
         );
         if let Some(provider_id) = provider_id {
-            guard.set_provider(provider_id, opt_mode);
+            guard.set_provider(provider_id, route, opt_mode);
         }
         if let Some(harness) = req.detected_harness {
             guard.set_tool_context(harness.id(), None, 0);
@@ -265,7 +270,7 @@ impl TelemetryHub {
             None,
             &[],
         );
-        guard.set_provider(provider_id.unwrap_or("unresolved"), None);
+        guard.set_provider(provider_id.unwrap_or("unresolved"), None, None);
         guard.fail_with_raw_request(error_message, raw_body);
     }
 
@@ -288,6 +293,7 @@ impl TelemetryHub {
         let snapshot = TaskSnapshot {
             task_id: task_id.clone(),
             provider_id: "agy".to_owned(),
+            route: None,
             optimization_mode: None,
             protocol,
             stream,

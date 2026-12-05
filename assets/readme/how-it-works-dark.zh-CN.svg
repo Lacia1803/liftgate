@@ -34,7 +34,7 @@
 <path d="M314 64 H626 a14 14 0 0 1 14 14 V114 H300 V78 a14 14 0 0 1 14 -14 z" fill="#161f3d"/>
 <path d="M300 114 H640" stroke="#2d3a6b"/>
 <rect x="300" y="64" width="340" height="484" rx="14" fill="none" stroke="#7c9bff" stroke-width="1.6"/>
-<g transform="translate(320 79)" fill="none" stroke="#7c9bff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M10 19 V3"/><path d="M4 9 L10 3 L16 9"/><path d="M2 21 H18"/></g>
+<g transform="translate(319 78) scale(0.34375)"><defs><linearGradient id="lgmark-tile" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#1a2840"/><stop offset="1" stop-color="#101a2b"/></linearGradient><linearGradient id="lgmark-beam" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#7db3f2"/><stop offset="1" stop-color="#3f84dd"/></linearGradient></defs><rect x="0.5" y="0.5" width="63" height="63" rx="14" fill="url(#lgmark-tile)" stroke="#ffffff" stroke-opacity="0.12"/><rect x="15" y="28" width="9" height="23" rx="2.5" fill="#e9eef6"/><rect x="40" y="28" width="9" height="23" rx="2.5" fill="#e9eef6"/><rect x="10" y="14" width="44" height="8" rx="2.5" fill="url(#lgmark-beam)"/></g>
 <text x="346" y="96" font-size="18" font-weight="700" fill="#f0f6fc" text-anchor="start">Liftgate</text>
 <text x="620" y="95" font-size="12" font-weight="400" fill="#9198a1" text-anchor="end" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace">127.0.0.1:8787</text>
 <path d="M334 164 V218" stroke="#2d3a6b" stroke-width="2"/>

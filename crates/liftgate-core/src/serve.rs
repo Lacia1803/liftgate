@@ -1,3 +1,4 @@
+use liftgate_provider_instances::{build_agy_extra_args, ensure_instance_dir};
 use std::path::PathBuf;
 use std::sync::{Arc, atomic::AtomicBool};
 use std::time::Duration;
@@ -5,7 +6,7 @@ use std::time::Duration;
 use liftgate_executable_path::{canonicalize_clean, resolve_agy_binary};
 use liftgate_server::{
     acp_client::{LiveAcpClient, LiveAcpConfig},
-    agy_instances::{AgyBackendFactory, AgyBackendPool, build_agy_extra_args, ensure_instance_dir},
+    agy_instances::{AgyBackendFactory, AgyBackendPool},
     context_capture::ContextCaptureConfig,
     error::AcpError,
     job::install_panic_cleanup_hook as install_server_panic_hook,
@@ -372,6 +373,8 @@ async fn serve(
     };
 
     let backend: Arc<Option<Arc<LiveAcpClient>>> = Arc::new(live_client.clone());
+    let login_bin = maybe_binary_path.clone();
+    let login_cwd = isolated_session_cwd.clone();
     let factory_binary_fallback = maybe_binary_path;
     let factory_session_cwd = isolated_session_cwd.clone();
     let factory_spill_dir = spill_dir.clone();
@@ -453,9 +456,30 @@ async fn serve(
             })
             .ok()
     });
+    let login_paths = state_paths.clone();
+    let router = liftgate_server::routes::DashboardLogin::install(router, move |dir, proxy| {
+        let Some(bin) = login_bin.clone() else {
+            return false;
+        };
+        let mut args = vec![std::ffi::OsString::from("acp"), "--login".into()];
+        if let Some(dir) = dir {
+            if liftgate_provider_instances::ensure_instance_dir(&dir).is_err() {
+                return false;
+            }
+            args.push("--gemini-dir".into());
+            args.push(dir.into_os_string());
+        }
+        let mut spec = crate::agy_manager::prepare_agy_terminal_spec_with_proxy(
+            bin,
+            &args,
+            proxy.as_ref(),
+            true,
+        );
+        spec.cwd = Some(login_cwd.clone());
+        crate::terminal::spawn_in_system_terminal(&login_paths, &spec).is_ok()
+    });
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
     let mut bg_tasks = JoinSet::new();
-
     let shutdown_telemetry = Arc::clone(&telemetry);
     let shutdown_stop_tx = stop_tx.clone();
     bg_tasks.spawn(async move {
@@ -470,45 +494,7 @@ async fn serve(
         let _ = shutdown_stop_tx.send_replace(true);
     });
 
-    {
-        let reaper_pool = Arc::clone(&pool);
-        let reaper_backends = Arc::clone(&agy_backends);
-        let reaper_telemetry = Arc::clone(&telemetry);
-        let mut reaper_stop_rx = stop_rx.clone();
-        bg_tasks.spawn(async move {
-            let mut ticker = tokio::time::interval(Duration::from_secs(60));
-            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            let _ = ticker.tick().await;
-            loop {
-                tokio::select! {
-                    biased;
-                    _ = reaper_stop_rx.wait_for(|&stop| stop) => break,
-                    _ = ticker.tick() => {
-                        let reaped = reaper_pool.reap_expired_idle_sessions_with_pool(
-                            liftgate_server::telemetry::unix_timestamp_ms(),
-                            liftgate_server::session_pool::DEFAULT_MAX_IDLE_SESSION_AGE_MS,
-                            &reaper_backends,
-                        );
-                        if reaped > 0 {
-                            tracing::info!(
-                                reaped_sessions = reaped,
-                                "reaped expired idle `agy acp` session worker(s)"
-                            );
-                            reaper_telemetry.notify_change();
-                        }
-                    }
-                }
-            }
-        });
-    }
-
-    if let Some(ref updater_client) = live_client {
-        let updater_paths = state_paths.clone();
-        let updater_client = Arc::clone(updater_client);
-        let updater_pool = Arc::clone(&pool);
-        let updater_telemetry = Arc::clone(&telemetry);
-        let updater_stop_tx = stop_tx.clone();
-        let updater_stop_rx = stop_rx.clone();
+    let updater = live_client.as_ref().map(|client| {
         let cli_overrides = crate::auto_update::AutoUpdateCliOverrides {
             lg: if args.no_lg_auto_update {
                 Some(false)
@@ -521,19 +507,20 @@ async fn serve(
                 args.agy_auto_update
             },
         };
-        bg_tasks.spawn(async move {
-            crate::auto_update::run_idle_fleet_auto_updater(
-                updater_paths,
-                updater_client,
-                updater_pool,
-                updater_telemetry,
-                cli_overrides,
-                updater_stop_tx,
-                updater_stop_rx,
-            )
-            .await;
-        });
-    }
+        crate::auto_update::scheduled_fleet(
+            state_paths.clone(),
+            Arc::clone(client),
+            Arc::clone(&pool),
+            Arc::clone(&telemetry),
+            cli_overrides,
+            stop_tx.clone(),
+        )
+    });
+    bg_tasks.spawn(liftgate_server::scheduler::run(
+        app_state.clone(),
+        stop_rx.clone(),
+        updater,
+    ));
 
     if let Some((launch, ready)) = managed {
         launch.publish(state_paths, DaemonPhase::Ready)?;

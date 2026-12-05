@@ -8,6 +8,7 @@ const zh = {
   views: {
     overview: "总览",
     usage: "用量与费用",
+    scheduler: "后台调度",
     tools: "工具调用",
     catalog: "工具目录",
     context: "完整上下文",
@@ -91,6 +92,7 @@ const en: ShellMessages = {
   views: {
     overview: "Overview",
     usage: "Usage & cost",
+    scheduler: "Scheduler",
     tools: "Tool calls",
     catalog: "Tool catalog",
     context: "Full context",

@@ -376,6 +376,7 @@ fn turns_rejected_before_the_driver_starts_are_captured() {
         "task_rejected".to_owned(),
         TaskProtocol::OpenaiResponses,
         Some("kiro"),
+        None,
         Some(OptimizationMode::Optimized),
         &req,
         "previous response `resp_gone` not found".to_owned(),

@@ -72,7 +72,7 @@ pub(super) async fn execute_stateless_http_turn(
         req.auxiliary_task,
         &req.messages,
     );
-    task_guard.set_provider_and_optimization(&provider_id_str, opt_mode);
+    task_guard.set_provider_and_optimization(&provider_id_str, resolved.route, opt_mode);
     // Stateless APIs keep no session, but the harness conversation continues across turns:
     // label it stably so telemetry shows one warm session instead of a new one per request.
     let (session_label, session_turn_index, conversation_continued) =

@@ -3,6 +3,7 @@ import { useEffect, useState } from "react";
 import {
   CircleAlert,
   CircleDollarSign,
+  Timer,
   FlaskConical,
   Gauge,
   Layers,
@@ -22,6 +23,7 @@ import {
   Terminal,
   Wrench,
 } from "lucide-react";
+import { LiftgateMark } from "@/components/Brand";
 import { LocaleToggle } from "@/components/LocaleToggle";
 import { ConnectionModal, ProbeModal } from "@/components/modals";
 import { ThemeToggle } from "@/components/ThemeToggle";
@@ -43,6 +45,7 @@ import { LaunchersView } from "@/views/Launchers";
 import { ProvidersView } from "@/views/Providers";
 import { SessionsView } from "@/views/Sessions";
 import { ToolCallsView } from "@/views/ToolCalls";
+import { SchedulerView } from "@/views/Scheduler";
 import { UsageView } from "@/views/Usage";
 
 const SIDEBAR_KEY = "lg_sidebar_collapsed";
@@ -58,6 +61,7 @@ const NAV: ReadonlyArray<{ group: "observe" | "infra"; items: ReadonlyArray<NavI
     items: [
       { id: "overview", icon: LayoutDashboard },
       { id: "usage", icon: CircleDollarSign },
+      { id: "scheduler", icon: Timer },
       { id: "tools", icon: Wrench },
       { id: "catalog", icon: Library },
       { id: "context", icon: ScrollText },
@@ -77,17 +81,6 @@ const NAV: ReadonlyArray<{ group: "observe" | "infra"; items: ReadonlyArray<NavI
     ],
   },
 ];
-
-function BrandMark(): React.JSX.Element {
-  return (
-    <span className="lg-brand-mark" aria-hidden="true">
-      <svg width="18" height="18" viewBox="0 0 32 32" fill="none" stroke="currentColor" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round">
-        <path d="M8 25V13a8 8 0 0 1 16 0v12" />
-        <path d="m12 19 4-4 4 4" />
-      </svg>
-    </span>
-  );
-}
 
 export function App(): React.JSX.Element {
   const { client, snapshot, connectionState, lastError, lowCacheRecords, toolCalls } = useGateway();
@@ -190,7 +183,7 @@ export function App(): React.JSX.Element {
 
       <aside className="lg-side" aria-label={m.shell.navAria}>
         <div className="lg-brand">
-          <BrandMark />
+          <LiftgateMark size={26} />
           <div className="lg-brand-text min-w-0">
             <div className="text-[14px] font-semibold leading-tight text-fg">Liftgate</div>
             <div className="lg-num text-[11px] leading-tight text-fg-4">
@@ -307,6 +300,7 @@ export function App(): React.JSX.Element {
           )}
 
           {view === "overview" && <OverviewView arg={arg} navigate={navigate} />}
+          {view === "scheduler" && <SchedulerView />}
           {view === "usage" && <UsageView arg={arg} navigate={navigate} />}
           {view === "tools" && <ToolCallsView arg={arg} navigate={navigate} />}
           {view === "catalog" && <CatalogView arg={arg} navigate={navigate} />}
@@ -317,7 +311,9 @@ export function App(): React.JSX.Element {
           {view === "launchers" && <LaunchersView />}
           {view === "routing" && <RoutingView />}
           {view === "optimization" && <OptimizationView />}
-          {view === "providers" && <ProvidersView />}
+          {view === "providers" && (
+            <ProvidersView selectedId={arg} open={(id) => navigate("providers", id)} close={() => navigate("providers")} />
+          )}
           {view === "diagnostics" && <DiagnosticsView onOpenProviders={() => navigate("providers")} />}
         </main>
       </div>

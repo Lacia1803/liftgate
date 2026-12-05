@@ -40,7 +40,9 @@ The optimization policy resolves the same way (`@<mode>` in the route, the
 policy). Disabled providers are rejected; a provider is never swapped for
 another on failure. Provider profiles live in `providers.json`, keys in the
 `0600` `credentials.json` vault or environment variables, all owned by
-`liftgate-provider-registry`.
+`liftgate-provider-registry`. The resolver also reports which rule matched
+(`ProviderRouteSource`); task telemetry carries it as `route`, so the
+dashboard's Routing view explains each decision instead of inferring it.
 
 Two provider families then diverge:
 
@@ -184,12 +186,17 @@ working directory.
 | `crates/liftgate-usage-ledger` | per-model quarter-hour token usage ledger (`usage-ledger.json`) and historical USD price book (`model-pricing.json`) |
 | `crates/liftgate-context-capture` | bounded full-context and failed-turn payload store (`context-captures/`) |
 | `crates/liftgate-media-retention` | outbound multimodal retention pass keeping the 10 most recent media parts without mutating stored/hashed history |
+| `crates/liftgate-provider-instances` | Shared instance defaults, managed state paths and official Antigravity argument policy. No registry, terminal, HTTP or async dependencies. |
+| `crates/liftgate-agy-instances` | Revisioned, cancel-safe lifecycle pool for AGY backends. |
 | `crates/liftgate-provider-registry` | `providers.json`, the `0600` credential vault, request routing, session pins and continuation / thinking-signature stores, with typed errors and atomic writes: no async runtime or HTTP |
 | `crates/liftgate-provider-stateful` | cross-platform process-tree supervision (`job.rs`), `StdioRpcPeer`, the stateful session pool and the `codex app-server` / `grok` ACP dialects |
+| `crates/liftgate-timing-wheel` | Dependency-free hierarchical index, generic reference wheel and one-shot callbacks. |
+| `crates/liftgate-task-runner` | Async group callbacks and supervised Tokio workers. |
+| `crates/liftgate-scheduler` | Recurring policies, FIFO dispatch, run tokens and bounded history over the timer index. |
 | `crates/liftgate-provider-quota` | plan quota of stateful providers through their official CLIs (`agy -p /usage`, `codex app-server` `account/rateLimits/read`, `grok` `_x.ai/billing`): zero-sized `QuotaSource` drivers dispatched by a one-byte enum, bounded supervised probes, pure parsers and a single-flight TTL cache |
 | `crates/liftgate-provider-http` | dual-mode HTTP/SSE transport and streaming codecs for OpenAI Responses, Anthropic Messages and Gemini |
 | `crates/liftgate-harness` | synchronous per-harness client adapters (`claude`, `codex`, `opencode`, `omp`, `pi`, `dsh`), structure-preserving YAML/TOML/JSON editors, displaced-config ledger, invocation classifiers, and executable & Windows shim discovery: no async runtime, HTTP or server dependencies |
-| `crates/liftgate-auto-update` | zero-session-gated idle update scheduler, `auto-update-state.json` ledger and supervised harness updaters |
+| `crates/liftgate-auto-update` | zero-session-gated update sweeps, `auto-update-state.json` ledger and supervised harness updaters |
 | `crates/liftgate-auto-update-tui` | the Ratatui Auto-Update Manager screen |
 | `crates/liftgate-server` | HTTP/SSE routes, provider-aware turn runners (`provider_runtime.rs`), ACP transport, `SessionPool`, `web_fetch`, telemetry (tool I/O ring buffer, session tool catalog, full-context capture, per-provider usage) |
 | `crates/liftgate-config-defaults` | gateway defaults and bounds shared by CLI flags and configuration validation |
@@ -221,7 +228,7 @@ liftgate-core, liftgate-tui, liftgate-auto-update-tui -> liftgate-display-format
 liftgate-core, liftgate-tui -> liftgate-transfer-progress
 liftgate-auto-update       -> liftgate-harness
 liftgate-server            -> liftgate-provider-registry, liftgate-provider-http,
-                              liftgate-provider-quota, liftgate-provider-stateful,
+                              liftgate-provider-quota, liftgate-task-runner, liftgate-scheduler, liftgate-provider-stateful,
                               liftgate-tool-virtualizer, liftgate-tool-failures,
                               liftgate-usage-ledger, liftgate-context-capture,
                               liftgate-media-retention
@@ -238,3 +245,40 @@ liftgate-types             -> liftgate-tool-parser,
 
 Leaf crates compile in parallel; heavy dependencies (`axum`, `clap`,
 `ratatui`, process supervision) stay in the crates that need them.
+
+## Recurring gateway work
+
+Quota warming, idle-session cleanup and fleet auto-updates share one
+hierarchical timing wheel owned by the gateway. The
+[design notes](timing-wheel-design.md) (Chinese) walk through ownership, the
+call chain and a worked example; [benchmarks](timing-wheel-benchmarks.md)
+list costs and limits.
+
+- `liftgate-timing-wheel`: `TimerIndex` links dense `u32` IDs into buckets by
+  absolute tick; the level is the highest bit in which deadline and cursor
+  differ, and a jump visits each ring at most once. `ReferenceWheel<T>` holds
+  one `Arc<T>` per placement, as in
+  [netpoll-cpp](https://github.com/acking-you/netpoll-cpp/blob/master/netpoll/net/inner/timing_wheel.h):
+  placing an object again clones its `Arc`, cascades move only the index, and
+  the object lives until its last placement expires. `TimingWheel` runs a
+  one-shot callback on that final release; cancelling or dropping the wheel
+  disarms it.
+- `liftgate-scheduler`: recurring policies on top of the reference wheel. Each
+  job keeps one `Arc` that every placement clones, so renewal does not
+  allocate. An expired placement is dropped outside the scheduler lock, queues
+  one run (missed periods coalesce) and places the next one with fresh jitter.
+  The scheduler also owns the FIFO queue, the worker limit, run tokens that
+  fence results of replaced jobs, busy retries and the last 128 events.
+- `liftgate-task-runner`: binds each job group to an async closure and runs it
+  on Tokio. A panicking worker still returns its slot.
+- `liftgate-server` (`scheduler.rs`): the gateway clock, `scheduler.json` and
+  the job list, rebuilt every five seconds from eligible provider profiles.
+  Only profiles that run the gateway's own executable with default arguments
+  are warmed unattended, and the launch revision is checked again before each
+  read. Edits are validated and saved before they take effect. The control
+  plane supplies the auto-update sweep: the wheel inherits the fleet interval,
+  and a busy sweep replaces the next deadline with a jittered retry. Upgrades
+  still require zero active sessions.
+
+The Scheduler page draws each level from the physical `[level, slot]` address of each
+job and the `from`/`to` addresses recorded with cascades and expirations.

@@ -1,9 +1,9 @@
 //! Re-exports the [`liftgate_agy_instances`] backend coordinator specialized for
 //! [`crate::error::AcpError`].
 
-pub use liftgate_agy_instances::{
-    AgyBackendResolveError, ManagedAgyBackend, build_agy_extra_args, ensure_instance_dir,
-};
+pub use liftgate_agy_instances::{AgyBackendResolveError, ManagedAgyBackend};
+
+pub use liftgate_provider_instances::{build_agy_extra_args, ensure_instance_dir};
 
 /// Async factory spawning or connecting a dedicated `agy acp` backend for a custom instance.
 pub type AgyBackendFactory<B> =

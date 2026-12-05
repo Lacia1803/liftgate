@@ -89,6 +89,24 @@ pub async fn run_harness_target_pass(
     supervisor: &dyn ChildGroupSupervisor,
     stop_rx: &watch::Receiver<bool>,
 ) -> SingleTargetRunResult {
+    gated_pass(target, check_only, supervisor, stop_rx, || true).await
+}
+
+pub(crate) async fn gated_pass(
+    target: AutoUpdateTarget,
+    check_only: bool,
+    supervisor: &dyn ChildGroupSupervisor,
+    stop_rx: &watch::Receiver<bool>,
+    idle: impl Fn() -> bool + Send,
+) -> SingleTargetRunResult {
+    let deferred = || SingleTargetRunResult {
+        target,
+        status: AutoUpdateLastOutcome::DeferredBusy,
+        previous_version: None,
+        current_version: None,
+        latest_version: None,
+        note: "idle gate closed before updater launch".into(),
+    };
     let Some(resolved) = resolve_harness_for_target(target) else {
         return SingleTargetRunResult {
             target,
@@ -136,6 +154,9 @@ pub async fn run_harness_target_pass(
         AutoUpdateTarget::Liftgate | AutoUpdateTarget::Agy => Some(&[]),
     };
 
+    if !idle() {
+        return deferred();
+    }
     let mut exec_res = match primary_args {
         Some(args) => {
             run_supervised_resolved_command(
@@ -160,6 +181,9 @@ pub async fn run_harness_target_pass(
             prefix_args: Vec::new(),
         };
         let fb_refs: Vec<&str> = fallback_args.iter().map(String::as_str).collect();
+        if !idle() {
+            return deferred();
+        }
         exec_res = run_supervised_resolved_command(
             &fb_resolved,
             &fb_refs,

@@ -284,17 +284,6 @@
     flex: none;
   }
 
-  .lg-brand-mark {
-    flex: none;
-    width: 26px;
-    height: 26px;
-    border-radius: 7px;
-    background: var(--lg-fg);
-    color: var(--lg-canvas);
-    display: grid;
-    place-items: center;
-  }
-
   .lg-nav {
     flex: 1;
     overflow-y: auto;
@@ -1841,6 +1830,23 @@
     padding: 12px 14px;
     border: 1px solid var(--lg-line);
     border-radius: 8px;
+  }
+}
+
+/* Dotted routing wires that carry a request in flight. */
+@keyframes lg-flow {
+  to {
+    stroke-dashoffset: -14;
+  }
+}
+
+.lg-flow {
+  animation: lg-flow 0.9s linear infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .lg-flow {
+    animation: none;
   }
 }
 

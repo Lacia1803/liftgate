@@ -12,6 +12,7 @@ pub async fn execute_normalized_turn_with_provider<B: AcpBackend>(
     telemetry: &Arc<TelemetryHub>,
     cfg: &GatewayRuntimeConfig,
     provider_id: String,
+    route: liftgate_types::provider::ProviderRouteSource,
     optimization: liftgate_types::provider::OptimizationPolicy,
     protocol: TaskProtocol,
     mut req: NormalizedTurnRequest,
@@ -42,7 +43,7 @@ pub async fn execute_normalized_turn_with_provider<B: AcpBackend>(
         req.auxiliary_task,
         &req.messages,
     );
-    task_guard.set_provider_and_optimization(&provider_id, optimization.mode());
+    task_guard.set_provider_and_optimization(&provider_id, route, optimization.mode());
 
     let timeout_secs = cfg.limits.turn_timeout_secs().get();
     let deadline = Instant::now() + Duration::from_secs(timeout_secs);

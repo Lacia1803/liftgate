@@ -1,5 +1,8 @@
 <p align="center">
-  <img src="packaging/icons/app_icon.svg" width="76" alt="Liftgate icon">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="packaging/icons/app_icon_dark.svg">
+    <img src="packaging/icons/app_icon.svg" width="76" alt="Liftgate icon">
+  </picture>
 </p>
 
 <h1 align="center">Liftgate</h1>

@@ -254,3 +254,89 @@ async fn launcher_inventory_requires_dashboard_origin_and_gateway_auth() {
         assert_eq!(resp.headers()["cache-control"], "no-store");
     }
 }
+
+#[tokio::test]
+async fn native_instance_login_requires_local_origin_auth_and_fixed_arguments()
+-> Result<(), Box<dyn std::error::Error>> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+    let state = test_state(
+        Arc::new(MockAcpBackend::new(Vec::new())),
+        30,
+        Some("test-key"),
+    );
+    let root = std::env::temp_dir().join(format!("lg-dashboard-login-{}", uuid::Uuid::new_v4()));
+    let registry = liftgate_server::provider_runtime::ProviderRuntimeRegistry::load_from_dir(
+        &root,
+        &ModelId::fallback_primary(),
+        None,
+    )?;
+    state.telemetry.set_provider_registry(Arc::new(registry));
+    let expected = root.join("providers/agy-2");
+    let opened = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let record = Arc::clone(&opened);
+    let app =
+        liftgate_server::routes::DashboardLogin::install(build_router(state), move |dir, _| {
+            assert_eq!(dir.as_ref(), Some(&expected));
+            record.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            true
+        });
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(liftgate_server::routes::serve_router(
+        listener,
+        app,
+        async {
+            let _ = stopped.await;
+        },
+    ));
+    let post = async |path: &str,
+                      origin: &str,
+                      key: &str,
+                      body: &str|
+           -> Result<String, std::io::Error> {
+        let mut tcp = TcpStream::connect(addr).await?;
+        tcp.write_all(format!("POST /api/telemetry/providers/{path} HTTP/1.1\r\nHost: {addr}\r\nOrigin: {origin}\r\nAuthorization: Bearer {key}\r\nX-Liftgate-Client: dashboard\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",body.len()).as_bytes()).await?;
+        let mut response = String::new();
+        tcp.take(8192).read_to_string(&mut response).await?;
+        Ok(response)
+    };
+    let origin = format!("http://{addr}");
+    let created = post("instances", &origin, "test-key", r#"{"driver":"agy_acp"}"#).await?;
+    assert!(
+        created.starts_with("HTTP/1.1 201") && created.contains("agy-2"),
+        "{created}"
+    );
+    let login = r#"{"provider_id":"agy-2"}"#;
+    for (from, key, body, status) in [
+        ("https://example.org", "test-key", login, "403"),
+        ("http://localhost:1", "test-key", login, "403"),
+        (origin.as_str(), "wrong", login, "401"),
+        (
+            origin.as_str(),
+            "test-key",
+            r#"{"provider_id":"agy","args":["--other"]}"#,
+            "400",
+        ),
+        (
+            origin.as_str(),
+            "test-key",
+            r#"{"provider_id":"openai"}"#,
+            "422",
+        ),
+        (origin.as_str(), "test-key", login, "200"),
+        (origin.as_str(), "test-key", login, "429"),
+    ] {
+        let response = post("login", from, key, body).await?;
+        assert!(
+            response.starts_with(&format!("HTTP/1.1 {status}")),
+            "{response}"
+        );
+    }
+    assert_eq!(opened.load(std::sync::atomic::Ordering::Relaxed), 1);
+    let _ = stop.send(());
+    task.await??;
+    std::fs::remove_dir_all(root)?;
+    Ok(())
+}

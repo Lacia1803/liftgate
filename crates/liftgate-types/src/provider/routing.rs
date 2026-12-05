@@ -68,6 +68,32 @@ impl ProviderRouteSpec {
     }
 }
 
+/// Which routing rule chose a turn's provider, in the order the gateway tries them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderRouteSource {
+    /// `/p/<spec>` in the request path.
+    Path,
+    /// The `x-liftgate-provider` request header.
+    Header,
+    /// The provider the caller's session is pinned to.
+    SessionPin,
+    /// The active provider, used when nothing else applies.
+    #[default]
+    Default,
+    /// A rule this build does not know, reported by a newer gateway.
+    #[serde(other)]
+    Unknown,
+}
+
+impl ProviderRouteSource {
+    /// The caller named the provider, by path or header.
+    #[must_use]
+    pub const fn is_explicit(self) -> bool {
+        matches!(self, Self::Path | Self::Header)
+    }
+}
+
 /// Parses a URL route provider specifier that names a provider (`<provider_id>` or
 /// `<provider_id>@<opt_mode>`); see [`ProviderRouteSpec::parse`] for the full grammar.
 #[must_use]

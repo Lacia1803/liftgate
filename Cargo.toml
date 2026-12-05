@@ -21,8 +21,12 @@ members = [
     "crates/liftgate-provider-stateful",
     "crates/liftgate-provider-http",
     "crates/liftgate-provider-registry",
+    "crates/liftgate-provider-instances",
     "crates/liftgate-agy-instances",
     "crates/liftgate-provider-quota",
+    "crates/liftgate-scheduler",
+    "crates/liftgate-task-runner",
+    "crates/liftgate-timing-wheel",
     "crates/liftgate-harness",
     "crates/liftgate-launcher-history",
     "crates/liftgate-auto-update",
@@ -41,13 +45,14 @@ members = [
 ]
 
 [workspace.package]
-version = "0.3.18"
+version = "0.3.19"
 edition = "2024"
 rust-version = "1.100.0"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/acking-you/liftgate"
 
 [workspace.dependencies]
+indexmap = { version = "2.14.2", features = ["serde"] }
 liftgate-process-group = { path = "crates/liftgate-process-group" }
 liftgate-acp-banners = { path = "crates/liftgate-acp-banners" }
 liftgate-v4a = { path = "crates/liftgate-v4a" }
@@ -69,8 +74,12 @@ liftgate-context-capture = { path = "crates/liftgate-context-capture", default-f
 liftgate-provider-stateful = { path = "crates/liftgate-provider-stateful", default-features = false }
 liftgate-provider-http = { path = "crates/liftgate-provider-http", default-features = false }
 liftgate-provider-registry = { path = "crates/liftgate-provider-registry", default-features = false }
+liftgate-provider-instances = { path = "crates/liftgate-provider-instances" }
 liftgate-agy-instances = { path = "crates/liftgate-agy-instances", default-features = false }
 liftgate-provider-quota = { path = "crates/liftgate-provider-quota", default-features = false }
+liftgate-scheduler = { path = "crates/liftgate-scheduler", default-features = false }
+liftgate-task-runner = { path = "crates/liftgate-task-runner", default-features = false }
+liftgate-timing-wheel = { path = "crates/liftgate-timing-wheel", default-features = false }
 liftgate-launcher-history = { path = "crates/liftgate-launcher-history" }
 liftgate-harness = { path = "crates/liftgate-harness", default-features = false }
 liftgate-auto-update = { path = "crates/liftgate-auto-update", default-features = false }

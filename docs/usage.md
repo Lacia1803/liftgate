@@ -662,8 +662,11 @@ session's tool catalog (how client tools were virtualized onto `lg`, client vs.
 wire definitions, and context composition), opt-in full-context captures, the
 session pool (idle or MCP-suspended sessions can be closed by hand, and the
 Hybrid MCP Tool Bridge and `>=300k` vision offload can be toggled live), the
-model catalog, the providers (readiness, connectivity tests, the default
-provider and the optimization policy) and the last lines of `agy` stderr. A usage view prices every request
+model catalog, the providers (instances, readiness, sign-in, connectivity tests,
+quota, the default provider and the optimization policy), how recent requests
+were routed, the background scheduler (quota warming, idle-session cleanup and
+auto-update, with next runs and why a run failed) and the last lines of `agy`
+stderr. A usage view prices every request
 from its model's API price (defaults follow each provider's published standard
 price and can be overridden per model) and totals tokens and cost per model, for
 today, yesterday, the last 7 or 30 days, any single day, or everything recorded,

@@ -405,6 +405,9 @@ pub enum CliError {
     #[error("provider `{id}` signs in through its own CLI, not an API key")]
     ProviderUsesCliLogin { id: String, command: &'static str },
 
+    #[error("provider `{id}` was created elsewhere while this command ran; run it again")]
+    ProviderIdTaken { id: String },
+
     #[error("provider connectivity test failed")]
     ProviderProbe {
         #[source]
@@ -792,6 +795,7 @@ pub fn recovery_hint_for_error(err: &CliError, bin: &str) -> Option<String> {
             ProviderRegistryError::PreviousResponseNotFound { .. } => {
                 "Start a new conversation; the stored history has expired.".to_owned()
             }
+            ProviderRegistryError::InstanceLimit => "Choose a custom instance ID.".to_owned(),
             ProviderRegistryError::CorruptStateFile { .. }
             | ProviderRegistryError::ReadStateFile { .. } => {
                 "Fix the JSON by hand, or move the file away to start from defaults.".to_owned()
